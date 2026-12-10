@@ -14,5 +14,8 @@ Copied from crates.io (without its examples, docs and tests) and wired in by `[p
   refreshing). The workspace's regions decide themselves when to draw again. A nested view is reused only
   when its recorded ranges are from the frame just before (`Window::frames_drawn`): a frame that reused
   its parent whole left them pointing into an older frame.
+- `src/elements/div.rs`, `src/elements/list.rs`: a scroll container (div or list) that still has room to
+  scroll the wheel's way stops the event there, so the scroll container around it doesn't scroll at the
+  same time (upstream scrolls every container under the pointer at once). At its edge the wheel passes on.
 
 To move to a newer gpui-pre: copy it here and redo these, or drop the patch once upstream has an equivalent.

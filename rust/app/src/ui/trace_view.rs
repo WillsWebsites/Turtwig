@@ -1124,7 +1124,7 @@ fn step_key(ws: &Workspace, chat: &str, index: usize) -> Option<String> {
 }
 
 /** Runs `name` if it's one of this module's actions; false otherwise. */
-pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &serde_json::Map<String, serde_json::Value>, _window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<crate::workspace::Workspace>) -> bool {
+pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &serde_json::Map<String, serde_json::Value>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<crate::workspace::Workspace>) -> bool {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
     let chat = s("chat").or_else(|| ws.current_chat().map(|c| c.id.clone()));
     match name {
@@ -1148,16 +1148,25 @@ pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &ser
             true
         }
         "chat.detach" => {
-            if let Some(list) = chat.and_then(|c| ws.attachments.get_mut(&c)) {
+            let mut gone: Vec<String> = vec![];
+            if let Some(list) = chat.as_ref().and_then(|c| ws.attachments.get_mut(c)) {
                 let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize);
                 match (index, s("name")) {
                     (Some(i), _) if i < list.len() => {
-                        list.remove(i);
+                        gone.push(list.remove(i).token);
                     }
-                    (_, Some(n)) => list.retain(|p| p.name != n),
+                    (_, Some(n)) => {
+                        gone.extend(list.iter().filter(|p| p.name == n).map(|p| p.token.clone()));
+                        list.retain(|p| p.name != n);
+                    }
                     _ => {}
                 }
                 cx.notify();
+            }
+            if let Some(c) = chat.as_ref() {
+                for t in gone {
+                    ws.remove_attachment_pill(c, &t, window, cx);
+                }
             }
             true
         }

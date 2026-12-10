@@ -466,6 +466,11 @@ impl TerminalView {
     }
 
     fn on_wheel(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A terminal takes the wheel itself (its scrollback or the program in it): a scroll container
+        // around it (the tile page) mustn't scroll at the same time.
+        if self.look.wheel != "off" {
+            cx.stop_propagation();
+        }
         let (_, _, lh) = self.geom.get();
         let dy = f32::from(e.delta.pixel_delta(lh).y) / f32::from(lh).max(1.) * self.look.wheel_lines + self.wheel_rest;
         let lines = dy.trunc() as i32;

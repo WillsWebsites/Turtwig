@@ -25,6 +25,9 @@ pub struct Pending {
     pub preview: PathBuf,
     pub is_image: bool,
     pub status: Status,
+    /** The pill typed into the message box where it was pasted (`[Image #1]`, `[name]`), like T3 Code's
+    inline references; taking the attachment off takes the pill out too. Empty when none was typed. */
+    pub token: String,
 }
 
 pub fn is_image(p: &std::path::Path) -> bool {
@@ -94,12 +97,14 @@ impl Workspace {
             let id = self.next_attachment;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
             let image = self.is_image_path(&path);
+            let token = self.type_attachment_pill(&chat, &name, image, window, cx);
             self.attachments.entry(chat.clone()).or_default().push(Pending {
                 id,
                 name,
                 is_image: image,
                 preview: path.clone(),
                 status: Status::Uploading,
+                token,
             });
             let (chat, host) = (chat.clone(), host.clone());
             cx.spawn_in(window, async move |this, cx| {
@@ -122,6 +127,45 @@ impl Workspace {
             .detach();
         }
         cx.notify();
+    }
+
+    /** Types an inline reference to a new attachment at the message box's caret: `[Image #n]` (the next
+    number free in the text) for an image, `[name]` for another file, in backticks so it draws as a pill
+    (live_markdown). Off with `chat.inline_attachment_pills: false`. Returns the pill typed, or "". */
+    fn type_attachment_pill(&mut self, chat: &str, name: &str, image: bool, window: &mut Window, cx: &mut Context<Self>) -> String {
+        if self.settings.get("chat.inline_attachment_pills").and_then(Value::as_bool) == Some(false) {
+            return String::new();
+        }
+        self.ensure_composer(chat, window, cx);
+        let Some(c) = self.composers.get(chat).cloned() else { return String::new() };
+        let text = c.read(cx).value().to_string();
+        let token = if image {
+            let mut n = 1;
+            while text.contains(&format!("[Image #{n}]")) {
+                n += 1;
+            }
+            format!("`[Image #{n}]`")
+        } else {
+            format!("`[{name}]`")
+        };
+        let sep = if text.is_empty() || text.ends_with(' ') || text.ends_with('\n') { "" } else { " " };
+        let ins = format!("{sep}{token} ");
+        c.update(cx, |st, cx| st.insert(ins, window, cx));
+        token
+    }
+
+    /** Takes an attachment's inline pill out of the message box (when the attachment is removed). */
+    pub(crate) fn remove_attachment_pill(&mut self, chat: &str, token: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if token.is_empty() {
+            return;
+        }
+        let Some(c) = self.composers.get(chat).cloned() else { return };
+        let text = c.read(cx).value().to_string();
+        if !text.contains(token) {
+            return;
+        }
+        let next = if text.contains(&format!("{token} ")) { text.replacen(&format!("{token} "), "", 1) } else { text.replacen(token, "", 1) };
+        c.update(cx, |st, cx| st.set_value(next, window, cx));
     }
 
     /** Paths of the chat's uploaded attachments (clearing them); None while any is still uploading. */

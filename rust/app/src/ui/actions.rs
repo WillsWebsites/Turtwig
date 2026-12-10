@@ -1143,7 +1143,11 @@ impl Workspace {
                         let l = label.as_deref()?;
                         all.iter().find(|(nid, tip, _)| (nid.to_lowercase().contains(l) || tip.to_lowercase().contains(l)) && nid.ends_with(suffix))
                     })
-                    .map(|(_, _, a)| a.clone());
+                    .map(|(nid, _, a)| (nid.clone(), a.clone()));
+                if let Some((nid, _)) = &hit {
+                    crate::ui::drive::ghost_on_node(self, nid.trim_end_matches(":double").trim_end_matches(":press"));
+                }
+                let hit = hit.map(|(_, a)| a);
                 match hit {
                     Some(action) => self.run_action(&action, window, cx),
                     None if crate::ui::drive::reveal_and_click(self, id.as_deref(), a) => {}

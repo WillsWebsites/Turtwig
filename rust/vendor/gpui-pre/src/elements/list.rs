@@ -1600,6 +1600,15 @@ impl Element for List {
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                // a.box: a list with room to scroll this way keeps the wheel, so a scroll container
+                // around it (the tile page) doesn't scroll too; at its edge the wheel passes on.
+                let dy = event.delta.pixel_delta(px(20.)).y;
+                let top = list_state.logical_scroll_top();
+                let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
+                let at_end = list_state.is_scrolled_to_end().unwrap_or(true);
+                if (dy > px(0.) && !at_top) || (dy < px(0.) && !at_end) {
+                    cx.stop_propagation();
+                }
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(

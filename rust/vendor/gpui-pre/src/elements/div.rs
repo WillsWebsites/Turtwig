@@ -3336,10 +3336,23 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            // a.box: how far this container can scroll (as clamp_scroll_position works it out), so a
+            // nested scroll container with room to move keeps the wheel instead of its parent moving too.
+            let scroll_max = Point::from(self.content_size - hitbox.bounds.size).max(&Default::default());
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
+                    {
+                        let d = event.delta.pixel_delta(line_height);
+                        let room_y = overflow.y == Overflow::Scroll
+                            && ((d.y > px(0.) && old_scroll_offset.y < px(0.)) || (d.y < px(0.) && old_scroll_offset.y > -scroll_max.y + px(0.5)));
+                        let room_x = overflow.x == Overflow::Scroll
+                            && ((d.x > px(0.) && old_scroll_offset.x < px(0.)) || (d.x < px(0.) && old_scroll_offset.x > -scroll_max.x + px(0.5)));
+                        if room_y || room_x {
+                            cx.stop_propagation();
+                        }
+                    }
                     let mut delta = event.delta.pixel_delta(line_height);
 
                     if restrict_scroll_to_axis

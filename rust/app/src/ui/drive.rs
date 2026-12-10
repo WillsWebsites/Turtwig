@@ -22,7 +22,7 @@ pub(crate) const ACTIONS: &[(&str, &str)] = &[
     ("ui.file_drag", "{phase: enter | move | exit | drop | sweep, x, y, paths?, to_x?, to_y?, ms?}: files dragged over the window, through the app's own drag handling (not a real drag: macOS never sees it); sweep moves from x,y to to_x,to_y over ms at 60 moves a second"),
     ("ui.text_drag", "{x, y, to_x, to_y, ms?, then_x?, then_y?}: press, drag and let go of the mouse's left button from x,y to to_x,to_y through the app's own mouse handling (not a real drag: macOS never sees it), selecting the text it crosses; then_x/then_y move the pointer on with the button up"),
     ("ui.pointer", "{x, y, to_x, to_y, ms?, wheel?}: move the pointer (no button) from x,y to to_x,to_y over ms at 120 moves a second through the app's own mouse handling (not a real move: macOS never sees it), hovering what it crosses; with `wheel` (points a move, positive: down) it scrolls whatever is under it instead"),
-    ("ui.scroll", "{id | handle, to?: top | bottom | <y> , row?, by?, x?}: scroll a `scroll` node (its `props.handle`, or its id) or a virtual list; `row` brings that row into view, `by` scrolls that many points (positive: down)"),
+    ("ui.scroll", "{id | handle, to?: top | bottom | <y> , row?, by?, x?}: scroll a `scroll` node (its `props.handle`, or its id) or a virtual list; `row` brings that row into view, `by` scrolls that many points (positive: down), `reveal_top` (+ `reveal_height`) scrolls the least that shows that band of content"),
     ("ui.drop", "{key, value, kind?, zone?}: drop `value` on the target with that `drop_key` (inspect.json `ui.drops`) as a drag would: its matching `on.drop_item` runs if its `valid` check passes"),
 ];
 
@@ -138,6 +138,79 @@ fn field_text(ws: &Workspace, id: &str, cx: &App) -> Option<String> {
         return Some(e.read(cx).value().to_string());
     }
     super::widgets::textarea(id).map(|e| e.read(cx).value().to_string())
+}
+
+thread_local! {
+    /** Where the agent's own pointer is (x, y), when it last moved, and when it last clicked: drawn over
+    the window as a visible cursor (`ghost_view`) so you can watch what an agent driving the app does. */
+    static GHOST: std::cell::Cell<Option<(f32, f32, std::time::Instant, Option<std::time::Instant>)>> = const { std::cell::Cell::new(None) };
+}
+
+/** The agent's pointer is at x, y now (a synthetic move, drag, wheel or click). */
+pub(crate) fn ghost_at(x: f32, y: f32, click: bool) {
+    GHOST.with(|g| {
+        let now = std::time::Instant::now();
+        let prev_click = g.get().and_then(|p| p.3);
+        g.set(Some((x, y, now, if click { Some(now) } else { prev_click })));
+    });
+}
+
+/** A click on a node: the pointer goes to the middle of its box, if it has one on screen. */
+pub(crate) fn ghost_on_node(ws: &Workspace, id: &str) {
+    let b = ws.motion.borrow().bounds.iter().find(|(k, _)| k.as_str() == id || k.starts_with(id)).map(|(_, b)| *b);
+    if let Some(b) = b {
+        ghost_at(b[0] + b[2] / 2., b[1] + b[3] / 2., true);
+    }
+}
+
+/** The agent's cursor over the window: a mint pointer with a ring that pulses on a click, fading out
+`ui.agent_cursor_ms` (1600) after its last move. None once faded (or `ui.agent_cursor: false`). */
+pub(crate) fn ghost_view(ws: &Workspace, window: &mut Window) -> Option<AnyElement> {
+    if ws.settings.get("ui.agent_cursor").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let (x, y, moved, clicked) = GHOST.with(|g| g.get())?;
+    let life = ws.settings.num("ui.agent_cursor_ms", 1600.) as f32;
+    let age = moved.elapsed().as_secs_f32() * 1000.;
+    if age > life {
+        return None;
+    }
+    window.request_animation_frame();
+    let fade = if age > life - 400. { ((life - age) / 400.).clamp(0., 1.) } else { 1. };
+    let color = crate::ui::style::color(&Value::from("@accent"), &ws.settings.theme).unwrap_or(gpui::rgb(0x83e1c8).into());
+    let mut root = div().absolute().left(px(x)).top(px(y)).size(px(0.)).opacity(fade);
+    if let Some(c) = clicked.map(|c| c.elapsed().as_secs_f32()).filter(|t| *t < 0.45) {
+        let r = 6. + c / 0.45 * 16.;
+        root = root.child(div().absolute().left(px(-r)).top(px(-r)).size(px(r * 2.)).rounded_full().border_2().border_color(color).opacity(1. - c / 0.45));
+    }
+    // An arrow pointer with its tip at (x, y): the accent fill over a dark outline, so it reads anywhere.
+    let arrow = canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let o = b.origin;
+            let pts = [(0., 0.), (0., 17.), (4.5, 13.), (7.5, 19.5), (10., 18.5), (7., 12.), (12.5, 12.)];
+            let shape = |grow: f32| {
+                let mut p = PathBuilder::fill();
+                for (i, (px_, py_)) in pts.iter().enumerate() {
+                    let at = point(o.x + px(px_ + if *px_ == 0. { -grow } else { grow * 0.6 }), o.y + px(py_ + if *py_ == 0. { -grow * 1.4 } else { grow }));
+                    if i == 0 { p.move_to(at) } else { p.line_to(at) }
+                }
+                p.close();
+                p.build().ok()
+            };
+            if let Some(p) = shape(1.4) {
+                window.paint_path(p, gpui::rgba(0x0b0b0ee6));
+            }
+            if let Some(p) = shape(0.) {
+                window.paint_path(p, color);
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .top_0()
+    .size(px(24.));
+    Some(root.child(arrow).into_any_element())
 }
 
 /** `ui.click` on a row of a virtual list that isn't drawn: scroll it into view and click again once it is. */
@@ -315,12 +388,14 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             let modifiers = gpui::Modifiers::default();
             let then = a.get("then_x").map(|_| point(px(n("then_x")), px(n("then_y"))));
             cx.spawn_in(window, async move |_, cx| {
+                ghost_at(f32::from(from.x), f32::from(from.y), true);
                 let press = gpui::MouseDownEvent { button: MouseButton::Left, position: from, modifiers, click_count: 1, first_mouse: false };
                 let _ = cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx));
                 for i in 1..=steps {
                     cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                     let t = i as f32 / steps as f32;
                     let at = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                    ghost_at(f32::from(at.x), f32::from(at.y), false);
                     let moved = gpui::MouseMoveEvent { position: at, pressed_button: Some(MouseButton::Left), modifiers };
                     let _ = cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::MouseMove(moved), cx));
                 }
@@ -350,6 +425,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                     }
                     let t = i as f32 / steps as f32;
                     let position = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                    ghost_at(f32::from(position.x), f32::from(position.y), false);
                     let input = match wheel {
                         Some(dy) => gpui::PlatformInput::ScrollWheel(gpui::ScrollWheelEvent {
                             position,
@@ -389,6 +465,14 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                 }
                 if let Some(x) = a.get("x").and_then(Value::as_f64) {
                     o.x = -px(x as f32);
+                }
+                // reveal_top / reveal_height: scroll the least that brings that band (in content points) into view.
+                if let Some(t) = a.get("reveal_top").and_then(Value::as_f64) {
+                    let hh = a.get("reveal_height").and_then(Value::as_f64).unwrap_or(0.) as f32;
+                    let view = f32::from(h.bounds().size.height);
+                    let (t, cur) = (t as f32, -f32::from(o.y));
+                    let next = if t < cur { t } else if t + hh > cur + view { t + hh - view } else { cur };
+                    o.y = -px(next);
                 }
                 o.x = o.x.clamp(-max.x, px(0.));
                 o.y = o.y.clamp(-max.y, px(0.));

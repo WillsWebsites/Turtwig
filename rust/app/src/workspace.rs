@@ -5110,7 +5110,9 @@ impl Workspace {
 
     pub(crate) fn composer_view(&mut self, chat: Option<String>, props: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let chat = chat?;
-        if chat == crate::designer::CHAT_ID {
+        // A tile's message box exists as soon as it is drawn, not only after its chat is selected: a new
+        // agent's tile (or one reopened with chat.open) otherwise showed a collapsed box that took no clicks.
+        if chat == crate::designer::CHAT_ID || self.chat(&chat).is_some() {
             self.ensure_composer(&chat, window, cx);
         }
         let c = self.composers.get(&chat)?.clone();
@@ -5597,6 +5599,9 @@ impl Render for Workspace {
         let mut overlays: Vec<AnyElement> = shown.into_iter().map(|name| div().absolute().inset_0().child(self.render_view(name, &ctx, window, cx)).into_any_element()).collect();
         if let Some((_, src)) = self.image_view.clone() {
             overlays.push(self.image_viewer(src, cx));
+        }
+        if let Some(g) = crate::ui::drive::ghost_view(self, window) {
+            overlays.push(div().absolute().inset_0().child(g).into_any_element());
         }
         // Deferred, so the spinners turning over the window stay under them.
         let overlays: Vec<AnyElement> = overlays.into_iter().map(|o| deferred(crate::ui::anim::in_layer(0, o)).with_priority(0).into_any_element()).collect();

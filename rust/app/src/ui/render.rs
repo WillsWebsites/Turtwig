@@ -49,7 +49,7 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("row", "Children side by side."),
     ("column", "Children stacked."),
     ("stack", "Children layered on top of each other (later children on top); position them with `style.position: absolute`."),
-    ("scroll", "A scrolling container. `props.axis`: y (default) | x | both. `props.scrollbar`: never (default) | scrolling | hover | always. `props.handle` names it for `ui.scroll` (default: its id). `props.virtual`: true builds only the children on screen (each `for` item is one row), for long lists; then `props.align` top | bottom (rows sit at the bottom when they don't fill it), `props.follow` (stay at the end as rows are added), `props.overdraw` (points drawn past each edge, 400); each row is a `region` unless `props.region_rows` is false."),
+    ("scroll", "A scrolling container. `props.axis`: y (default) | x | both | none (held still). `props.scrollbar`: never (default) | scrolling | hover | always. `props.handle` names it for `ui.scroll` (default: its id). `props.virtual`: true builds only the children on screen (each `for` item is one row), for long lists; then `props.align` top | bottom (rows sit at the bottom when they don't fill it), `props.follow` (stay at the end as rows are added), `props.overdraw` (points drawn past each edge, 400); each row is a `region` unless `props.region_rows` is false."),
     ("text", "Text. `props.text` (templates allowed); a plain string node is shorthand for this. `props.selectable`: true lets it be selected and copied."),
     ("icon", "A Lucide icon. `props.name` (e.g. git-branch, panel-left, plus), `props.size` (points), `props.spin` (bool)."),
     ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`; settings `background` puts one behind the whole window."),
@@ -473,6 +473,8 @@ impl Workspace {
             el = match axis {
                 "x" => el.overflow_x_scroll(),
                 "both" => el.overflow_scroll(),
+                // Held still (a scroll lock): clips like a scroll view but takes no wheel.
+                "none" => el.overflow_hidden(),
                 _ => el.overflow_y_scroll(),
             };
             let name = props.get("handle").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| id.clone());
