@@ -202,7 +202,7 @@ pub fn set_badge(label: Option<&str>) {
     tile.display();
 }
 
-/** The main window's number, for `screencapture -l`. */
+/** The main window's number, for `capture_window`. */
 pub fn window_number() -> Option<i64> {
     let mtm = MainThreadMarker::new()?;
     let windows = NSApplication::sharedApplication(mtm).windows();
@@ -214,4 +214,73 @@ pub fn bounce(critical: bool) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let kind = if critical { NSRequestUserAttentionType::CriticalRequest } else { NSRequestUserAttentionType::InformationalRequest };
     NSApplication::sharedApplication(mtm).requestUserAttention(kind);
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+#[link(name = "ImageIO", kind = "framework")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CGWindowListCreateImage(bounds: CGRectRaw, list_option: u32, window: u32, image_option: u32) -> *mut std::ffi::c_void;
+    fn CGImageGetWidth(image: *mut std::ffi::c_void) -> usize;
+    fn CGImageDestinationCreateWithURL(url: *const std::ffi::c_void, kind: *const std::ffi::c_void, count: usize, options: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CGImageDestinationAddImage(dest: *mut std::ffi::c_void, image: *mut std::ffi::c_void, properties: *const std::ffi::c_void);
+    fn CGImageDestinationFinalize(dest: *mut std::ffi::c_void) -> bool;
+    fn CFURLCreateFromFileSystemRepresentation(alloc: *const std::ffi::c_void, buffer: *const u8, len: isize, is_dir: u8) -> *const std::ffi::c_void;
+    fn CFStringCreateWithCString(alloc: *const std::ffi::c_void, s: *const std::ffi::c_char, encoding: u32) -> *const std::ffi::c_void;
+    fn CFRelease(obj: *const std::ffi::c_void);
+}
+
+#[repr(C)]
+struct CGRectRaw {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/** Writes a PNG of one of this app's own windows to `path`. The window server hands a process its own
+windows without the Screen Recording permission, so (unlike running `screencapture`, which macOS checks
+against the app's saved grant and prompts for whenever the grant doesn't match the build's signature) this
+never asks for anything. Safe off the main thread. */
+pub fn capture_window(window_number: i64, path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    // The image is written beside the target and renamed over it, so a reader never sees half a file.
+    let tmp = path.with_extension("png.part");
+    let bytes = tmp.as_os_str().as_bytes();
+    // SAFETY: plain C calls with valid arguments; every object created here is released here.
+    unsafe {
+        // CGRectNull (the window's own bounds), kCGWindowListOptionIncludingWindow,
+        // kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution (no shadow, full pixels).
+        let null_rect = CGRectRaw { x: f64::INFINITY, y: f64::INFINITY, w: 0.0, h: 0.0 };
+        let image = CGWindowListCreateImage(null_rect, 1 << 3, window_number as u32, 1 | (1 << 3));
+        if image.is_null() {
+            return Err("the window server returned no image for the window".into());
+        }
+        if CGImageGetWidth(image) == 0 {
+            CFRelease(image);
+            return Err("the window's image is empty".into());
+        }
+        let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, 0);
+        let kind = CFStringCreateWithCString(std::ptr::null(), c"public.png".as_ptr(), 0x0800_0100);
+        let dest = if url.is_null() || kind.is_null() { std::ptr::null_mut() } else { CGImageDestinationCreateWithURL(url, kind, 1, std::ptr::null()) };
+        let ok = !dest.is_null() && {
+            CGImageDestinationAddImage(dest, image, std::ptr::null());
+            CGImageDestinationFinalize(dest)
+        };
+        if !dest.is_null() {
+            CFRelease(dest);
+        }
+        if !kind.is_null() {
+            CFRelease(kind);
+        }
+        if !url.is_null() {
+            CFRelease(url);
+        }
+        CFRelease(image);
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("couldn't write {}", tmp.display()));
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("couldn't move the snapshot to {}: {e}", path.display()))
 }

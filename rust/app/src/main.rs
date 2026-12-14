@@ -125,6 +125,14 @@ impl gpui_kit::AssetSource for Assets {
 fn main() {
     // `--iconset DIR` writes the bundle icon's PNGs from the settings' logo (bundle.sh turns them into AppIcon.icns).
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--check-settings") {
+        if let Err(error) = settings::load() {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        println!("settings valid");
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("--iconset") {
         if let Err(e) = logo::write_iconset(std::path::Path::new(args.get(2).map(String::as_str).unwrap_or("AppIcon.iconset"))) {
             eprintln!("{e:#}");

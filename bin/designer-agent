@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Attach the same app context/tools as ordinary chats, then launch Claude."""
+
+import os
+import sys
+from pathlib import Path
+
+import agent_runtime
+
+arguments = sys.argv[1:]
+if not arguments:
+    raise SystemExit('designer-agent requires the Claude executable and its arguments')
+claude, *arguments = arguments
+os.execvpe(claude, agent_runtime.attach_claude([claude, *arguments], 'designer', str(agent_runtime.settings_dir())), os.environ)

@@ -70,7 +70,7 @@ full at the end of this file. Change anything by overriding it in your settings 
 | `uploads` | `dir` (where pasted and dropped files are copied, ~/.agent-box/uploads) and `remote_dir` (the same on the other machine). |
 | `sounds` | A sound per event: `chat.finished`, `chat.question` (a finished turn ending in a question), `chat.waiting`, `chat.stopped`, `designer.finished`. Values are macOS sound names or audio file paths; null silences one. Also `volume` (0-1), `when` (`always` or `unfocused`), `enabled`. The `sound` action plays one anywhere. |
 | `logo` | The logo shown by `logo` nodes, the Dock while the app runs, and the app bundle's icon. See Logo. |
-| `keys` | `[{"key": "cmd-k", "do": <action>, "if": <jq>}]`. Key names: `cmd`, `ctrl`, `alt`, `shift` + `-` + key (`cmd-shift-p`, `ctrl-\``, `cmd-\\`). |
+| `keys` | `[{"key": "cmd-k", "do": <action>, "if": <jq>}]`. Key names: `cmd`, `ctrl`, `alt`, `shift` + `-` + key (`cmd-shift-p`, `ctrl-\``, `cmd-\\`). `not_in` leaves a key to the focused `terminal`, `composer` or `input`; `before_input: true` runs it ahead of a focused text box's own binding for the same key (⌥⌘↑ adds a cursor there otherwise). |
 | `commands` | Command palette entries: `[{"label", "do", "if"}]`. Worktrees are added automatically. |
 | `motion` | How things move: `move` (glide to new positions), `enter` (how new nodes come in), `style` (colors and sizes ease), `enabled`. See Motion. |
 | `chat` | Look of the built-in transcript, composer, and waiting card: style objects per part. `permission_options`: an SDK chat's permission card (allow, always allow, deny). `table_scroll`: a wide markdown table scrolls sideways like a code block (`shift`, `speed`, `scrollbar`; false: as `markdown.table` says). |

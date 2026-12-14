@@ -262,7 +262,7 @@ fn flag(d: &mut Value, id: &str, why: &str) {
     flags.retain(|x| x["chat"].as_str() != Some(id));
     flags.push(json!({ "chat": id, "name": name, "why": why }));
     d["flags"] = Value::Array(flags);
-    ab::run(json!({ "do": "notify.system", "chat": id, "title": format!("{name} needs you"), "text": why, "sound": true }));
+    ab::run(json!({ "do": "notify.system", "chat": id, "title": format!("{name} needs you"), "text": why, "sound": false }));
 }
 
 fn unflag(d: &mut Value, id: &str) {

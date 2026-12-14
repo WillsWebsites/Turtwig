@@ -4,9 +4,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release -p agent-box-app -p agent-boxd
-app="$HOME/Applications/Turtwig.app"
-# The app was a.box (and Agent Box) before the fork; clear those bundles too.
-rm -rf "$app" "$HOME/Applications/a.box.app" "$HOME/Applications/Agent Box.app"
+output=""
+if [[ "${1:-}" == "--output" && -n "${2:-}" ]]; then
+  output="$2"
+elif [[ $# -ne 0 ]]; then
+  echo 'usage: bundle.sh [--output /path/to/Turtwig.app]' >&2
+  exit 2
+fi
+parent="${output:-$HOME/Applications/Turtwig.app}"
+mkdir -p "$(dirname "$parent")"
+stage=$(mktemp -d "$(dirname "$parent")/.turtwig-stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Turtwig.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/agent-box "$app/Contents/MacOS/Turtwig"
 # The bundle icon comes from the settings' logo, like the Dock icon the running app shows.
@@ -33,4 +42,11 @@ PLIST
 identity=$(security find-identity -p codesigning 2> /dev/null | awk -F'"' '/Turtwig Local Signing/ {print $2; exit}')
 # allow-jit lets wasmtime compile scripts to machine code.
 codesign --force --sign "${identity:--}" --entitlements app/entitlements.plist "$app" > /dev/null 2>&1
-echo "installed $app"
+codesign --verify --strict "$app"
+if [[ -n "$output" ]]; then
+  [[ ! -e "$output" ]] || { echo "output already exists: $output" >&2; exit 1; }
+  mv "$app" "$output"
+  echo "staged $output"
+else
+  python3 ../bin/app-update install --bundle "$app"
+fi

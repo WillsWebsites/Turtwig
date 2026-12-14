@@ -122,6 +122,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             if let (Some(chat), Some(text)) = (chat, text) {
                 ws.quotes.entry(chat.clone()).or_default().push(text);
                 ws.select_tip = None;
+                ws.ctx_rev += 1;
                 TextSelection::clear(window, cx);
                 ws.focus_area_action("composer", Some(chat), window, cx);
             }
@@ -133,9 +134,10 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             if let (Some(list), Some(i)) = (chat.and_then(|c| ws.quotes.get_mut(&c)), index) {
                 if i < list.len() {
                     list.remove(i);
+                    ws.ctx_rev += 1;
+                    cx.notify();
                 }
             }
-            cx.notify();
             true
         }
         _ => false,

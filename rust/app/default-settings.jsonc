@@ -2299,7 +2299,332 @@
       "on": { "click": { "do": "state.set", "key": "{{ .props.key }}", "value": "{{ .props.value }}" } },
       "children": [{ "type": "text", "props": { "text": "{{ .props.text }}" } }]
     }
+  ,
+
+  "AgentModelPicker": {
+  "type": "box",
+  "style": {
+    "position": "relative",
+    "shrink": 0
   },
+  "children": [
+    {
+      "id": "agent-model-pick",
+      "type": "row",
+      "tooltip": "Model and reasoning effort",
+      "on": {
+        "click": {
+          "do": "state.set",
+          "key": "agent_model_menu",
+          "value": "{{ if .state.agent_model_menu == .props.chat then null else .props.chat end }}"
+        }
+      },
+      "style": {
+        "height": 24,
+        "padding": [
+          0,
+          8
+        ],
+        "gap": 5,
+        "align": "center",
+        "radius": 10,
+        "font_size": 11.5,
+        "color": "@text",
+        "cursor": "pointer",
+        "background": "@hover",
+        "hover": {
+          "background": "@selection"
+        }
+      },
+      "children": [
+        {
+          "type": "text",
+          "props": {
+            "text": "{{ (((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .agent // \"claude\")) as $ag | (((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .model // \"\")) as $cur | ([.settings.composer_models[] | select((.agent // \"claude\") == $ag and .match != null) | select(.match as $m | ($cur | ascii_downcase | contains($m)))] | .[0].name) // (if $cur == \"\" then (.agents[$ag].name // \"Default\") else $cur end) }}"
+          },
+          "style": {
+            "font_size": 11.5
+          }
+        },
+        {
+          "type": "text",
+          "props": {
+            "text": "{{ {low:\"Low\",medium:\"Medium\",high:\"High\",xhigh:\"Extra high\",max:\"Max\",ultra:\"Ultra\",persistent:\"Persistent\",default:\"Default\"}[((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .effort // \"medium\")] // ((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .effort // \"medium\") }}"
+          },
+          "style": {
+            "font_size": 10.5,
+            "color": "@text_muted"
+          }
+        },
+        {
+          "type": "icon",
+          "props": {
+            "name": "chevron-down",
+            "size": 10
+          }
+        }
+      ]
+    },
+    {
+      "if": ".state.agent_model_menu == .props.chat and (.app.dragging | not)",
+      "type": "box",
+      "layer": "top",
+      "style": {
+        "position": "absolute",
+        "left": -4000,
+        "top": -4000,
+        "width": 9000,
+        "height": 9000
+      },
+      "on": {
+        "click": {
+          "do": "state.set",
+          "key": "agent_model_menu",
+          "value": null
+        }
+      }
+    },
+    {
+      "if": ".state.agent_model_menu == .props.chat",
+      "id": "agent-model-panel",
+      "type": "column",
+      "layer": "top",
+      "style": {
+        "position": "absolute",
+        "top": "{{ if .props.up then null else 28 end }}",
+        "bottom": "{{ if .props.up then 32 else null end }}",
+        "right": 0,
+        "width": 310,
+        "padding": 6,
+        "gap": 2,
+        "radius": 12,
+        "border": 1,
+        "border_color": "@line",
+        "background": "@card",
+        "shadow": "lg"
+      },
+      "children": [
+        {
+          "for": "[.settings.composer_models[] | .agent // \"claude\"] | unique | sort | map({agent: .})",
+          "as": "g",
+          "key": ".g.agent",
+          "id": "agent-model-group",
+          "type": "column",
+          "style": {
+            "gap": 1
+          },
+          "children": [
+            {
+              "type": "text",
+              "props": {
+                "text": "{{ .agents[.g.agent] as $a | {anthropic:\"Anthropic\",openai:\"OpenAI\"}[$a.provider // \"\"] // $a.name // .g.agent }}"
+              },
+              "style": {
+                "font_size": 11.5,
+                "font_weight": "semibold",
+                "color": "@text_faint",
+                "padding": [
+                  5,
+                  8
+                ]
+              }
+            },
+            {
+              "for": "(.g.agent) as $ag | [.settings.composer_models[] | select((.agent // \"claude\") == $ag)]",
+              "as": "m",
+              "key": ".m.id",
+              "id": "agent-model-option",
+              "type": "row",
+              "tooltip": "{{ .m.about }}",
+              "on": {
+                "click": [
+                  {
+                    "do": "state.set",
+                    "key": "agent_model_menu",
+                    "value": null
+                  },
+                  {
+                    "do": "if",
+                    "cond": "{{ .props.chat == \"designer\" }}",
+                    "then": {
+                      "do": "designer.handoff",
+                      "agent": "{{ .m.agent // \"claude\" }}",
+                      "model": "{{ if (.m | has(\"model\")) then (.m.model // \"\") else .m.id end }}"
+                    },
+                    "else": {
+                      "do": "model.select",
+                      "chat": "{{ .props.chat }}",
+                      "agent": "{{ .m.agent // \"claude\" }}",
+                      "model": "{{ if (.m | has(\"model\")) then (.m.model // \"\") else .m.id end }}"
+                    }
+                  }
+                ]
+              },
+              "style": {
+                "height": 28,
+                "padding": [
+                  0,
+                  8
+                ],
+                "gap": 8,
+                "align": "center",
+                "radius": 7,
+                "cursor": "pointer",
+                "hover": {
+                  "background": "@hover"
+                }
+              },
+              "children": [
+                {
+                  "type": "text",
+                  "props": {
+                    "text": "{{ .m.name }}"
+                  },
+                  "style": {
+                    "font_size": 13,
+                    "color": "@text",
+                    "grow": 1,
+                    "min_width": 0,
+                    "truncate": true
+                  }
+                },
+                {
+                  "if": "(.m.agent // \"claude\") == ((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .agent // \"claude\") and ((.m.model // .m.id) == ((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .model // \"\") or (.m.match != null and (.m.match as $m | ((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .model // \"\") | ascii_downcase | contains($m))))",
+                  "type": "icon",
+                  "props": {
+                    "name": "check",
+                    "size": 14,
+                    "color": "@text"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "divider",
+          "style": {
+            "margin": [
+              4,
+              4
+            ]
+          }
+        },
+        {
+          "type": "AgentEffortPicker",
+          "props": {
+            "chat": "{{ .props.chat }}",
+            "agent": "{{ .props.agent }}",
+            "model": "{{ .props.model }}",
+            "effort": "{{ .props.effort }}",
+            "levels": "{{ .props.levels }}"
+          }
+        },
+        {
+          "type": "text",
+          "props": {
+            "text": "Continues here with your next message."
+          },
+          "style": {
+            "font_size": 10.5,
+            "color": "@text_faint",
+            "padding": [
+              4,
+              8
+            ]
+          }
+        }
+      ]
+    }
+  ]
+},
+  "AgentEffortPicker": {
+  "type": "column",
+  "style": {
+    "gap": 6,
+    "padding": [
+      6,
+      8
+    ]
+  },
+  "children": [
+    {
+      "type": "text",
+      "props": {
+        "text": "Reasoning effort"
+      },
+      "style": {
+        "font_size": 11.5,
+        "color": "@text_faint"
+      }
+    },
+    {
+      "type": "row",
+      "style": {
+        "gap": 3,
+        "align": "center",
+        "wrap": true
+      },
+      "children": [
+        {
+          "for": "(.data.model_selection[.props.chat].levels // .props.levels) as $levels | if ($levels // [] | length) > 0 then $levels else ((((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .agent // \"claude\")) as $ag | (.agents[$ag].effort_levels // (if $ag == \"codex\" then [\"low\", \"medium\", \"high\", \"xhigh\"] else [\"low\", \"medium\", \"high\", \"xhigh\", \"max\"] end))) end",
+          "as": "level",
+          "key": ".level",
+          "id": "agent-effort-option",
+          "type": "box",
+          "tooltip": "Applies to the next message.",
+          "on": {
+            "click": {
+              "do": "if",
+              "cond": "{{ .props.chat == \"designer\" }}",
+              "then": {
+                "do": "designer.handoff",
+                "agent": "claude",
+                "model": "{{ .designer.model // \"\" }}",
+                "effort": "{{ .level }}"
+              },
+              "else": {
+                "do": "model.select",
+                "chat": "{{ .props.chat }}",
+                "effort": "{{ .level }}"
+              }
+            }
+          },
+          "style": {
+            "padding": [
+              5,
+              6
+            ],
+            "radius": 6,
+            "grow": 1,
+            "cursor": "pointer",
+            "background": "{{ if .level == ((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .effort // \"medium\") then \"@selection\" else \"@hover\" end }}",
+            "border": 1,
+            "border_color": "{{ if .level == ((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .effort // \"medium\") then \"@selection_border\" else \"@line\" end }}",
+            "hover": {
+              "background": "@selection"
+            }
+          },
+          "children": [
+            {
+              "type": "text",
+              "props": {
+                "text": "{{ {low:\"Low\",medium:\"Med\",high:\"High\",xhigh:\"X-high\",max:\"Max\",ultra:\"Ultra\",persistent:\"Persistent\"}[.level] // .level }}"
+              },
+              "style": {
+                "font_size": 11.5,
+                "color": "@text",
+                "align": "center"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+},
 
   // What happens when things happen (SETTINGS.md, Events, lists them all: app.start, app.focus,
   // host.connected, chat.added, chat.message, worktree.mr, select, hook, usage.level, ...). Each event:
@@ -2425,14 +2750,14 @@
   // chat.background_finished: a turn the agent started on its own (a subagent or background task
   // reporting back) finished without a reply (or a quiet one); silent unless set, and no banner unless `events` sets one.
   "sounds": {
-    "enabled": true,
+    "enabled": false,
     "volume": 1,
     "when": "always",
-    "chat.finished": "Glass",
-    "chat.question": "Ping",
-    "chat.waiting": "Funk",
+    "chat.finished": null,
+    "chat.question": null,
+    "chat.waiting": null,
     "chat.stopped": null,
-    "designer.finished": "Glass",
+    "designer.finished": null,
     // The events whose sound becomes chat.question when the chat's last reply asks something.
     "question_event": "chat.finished"
   },
@@ -3276,6 +3601,7 @@
         "title": { "records": [{ "type": "custom-title", "field": "customTitle" }, { "type": "ai-title", "field": "aiTitle" }] }
       },
       "codex": {
+        "transport": "sdk",
         "name": "Codex", "icon": "aperture", "color": "@text", "tab_icon": true,
         "bin": "codex", "session": "discovered", "sessions_dir": "~/.codex/sessions", "transcripts": "codex",
         "new": ["{bin}", "-c", "check_for_update_on_startup=false", "-c", "projects={\"{realdir}\"={trust_level=\"trusted\"}}", ["--model", "{model}"], ["{prompt}"]],

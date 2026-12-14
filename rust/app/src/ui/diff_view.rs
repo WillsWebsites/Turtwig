@@ -519,7 +519,8 @@ pub(crate) const ACTIONS: &[(&str, &str)] = &[
 ];
 
 /** Runs `name` if it's one of this module's actions; false otherwise. */
-pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, _window: &mut Window, cx: &mut Context<Workspace>) -> bool {
+pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, window: &mut Window, cx: &mut Context<Workspace>) -> bool {
+    let collapsed = ws.diff_collapsed.len();
     let path = a.get("path").and_then(Value::as_str).map(str::to_string);
     let named = a.get("worktree").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     match name {
@@ -529,7 +530,6 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, _
                 if !ws.diff_collapsed.remove(&k) {
                     ws.diff_collapsed.insert(k);
                 }
-                cx.notify();
             }
         }
         "diff.jump" => {
@@ -549,7 +549,7 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, _
                 } else {
                     s.uniform.scroll_to_item(start, ScrollStrategy::Top);
                 }
-                cx.notify();
+                window.refresh();
             }
         }
         "diff.open" => {
@@ -576,6 +576,10 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, _
             None => ws.diff_collapsed.clear(),
         },
         _ => return false,
+    }
+    if collapsed != ws.diff_collapsed.len() {
+        ws.ctx_rev += 1;
+        cx.notify();
     }
     true
 }

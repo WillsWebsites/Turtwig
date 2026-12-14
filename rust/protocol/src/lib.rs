@@ -6,6 +6,12 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+pub fn delivery_id() -> String {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{}-{time}-{}", std::process::id(), SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -53,7 +59,8 @@ pub enum Call {
     ChatStop { chat_id: String },
     ChatArchive { chat_id: String },
     /** Type text into the chat and submit it. */
-    ChatSend { chat_id: String, text: String },
+    ChatSend { chat_id: String, text: String, #[serde(default)] delivery_id: Option<String> },
+    ChatDelivery { chat_id: String, delivery_id: String },
     /** tmux key names (`Up`, `Down`, `Enter`, `Escape`, `C-c`) for prompts and questions. */
     ChatKeys { chat_id: String, keys: Vec<String> },
     /** An SDK chat (transport "sdk"): a control request to its `claude` process (`{subtype: "interrupt" |
@@ -458,6 +465,10 @@ pub struct Chat {
     /** An SDK chat's effort level (low | medium | high | xhigh), when set. */
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Value,
 }
 
 fn default_transport() -> String {

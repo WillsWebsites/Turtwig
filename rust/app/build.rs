@@ -3,6 +3,9 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=TURTWIG_BUILD_ID");
+    let build_id = env::var("TURTWIG_BUILD_ID").unwrap_or_else(|_| "development".into());
+    println!("cargo:rustc-env=TURTWIG_BUILD_ID={build_id}");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root = manifest.join("../..").canonicalize().expect("repo root");
     let scripts = root.join("user-settings/scripts");

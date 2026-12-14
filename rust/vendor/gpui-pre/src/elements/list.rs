@@ -132,15 +132,6 @@ impl FollowState {
         matches!(self, FollowState::Tail { is_following: true })
     }
 
-    fn has_stopped_following(&self) -> bool {
-        matches!(
-            self,
-            FollowState::Tail {
-                is_following: false
-            }
-        )
-    }
-
     fn start_following(&mut self) {
         if let FollowState::Tail {
             is_following: false,
@@ -637,7 +628,7 @@ impl ListState {
     /// Pause tail-following, freezing the list at its current scroll
     /// position. Unlike [`Self::set_follow_mode`] with [`FollowMode::Normal`],
     /// this keeps the list in `Tail` mode, so it will resume following
-    /// automatically once the view returns to the bottom. No-op when the list
+    /// when the user scrolls back to the bottom. No-op when the list
     /// isn't currently following.
     ///
     /// Useful when something other than the user grows an item (e.g. zooming a
@@ -937,6 +928,8 @@ impl StateInner {
 
         if delta.y > px(0.) {
             self.follow_state.stop_following();
+        } else if delta.y < px(0.) && new_scroll_top >= scroll_max - px(1.) {
+            self.follow_state.start_following();
         }
 
         if let Some(handler) = self.scroll_handler.as_mut() {
@@ -1204,18 +1197,6 @@ impl StateInner {
         cursor.seek(&Count(measured_range.end), Bias::Right);
         new_items.append(cursor.suffix(), ());
         self.items = new_items;
-
-        // If follow_tail mode is on but the user scrolled away
-        // (is_following is false), check whether the current scroll
-        // position has returned to the bottom.
-        if self.follow_state.has_stopped_following() {
-            let padding = self.last_padding.unwrap_or_default();
-            let total_height = self.items.summary().height + padding.top + padding.bottom;
-            let scroll_offset = self.scroll_top(&scroll_top);
-            if scroll_offset + available_height >= total_height - px(1.0) {
-                self.follow_state.start_following();
-            }
-        }
 
         // If none of the visible items are focused, check if an off-screen item is focused
         // and include it to be rendered after the visible items so keyboard interaction continues
@@ -1547,7 +1528,7 @@ impl Element for List {
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: item.size_hint(),
                     focus_handle: item.focus_handle(),
                 }),
                 (),
@@ -2399,7 +2380,7 @@ mod test {
         state.remeasure();
 
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
-            view.into_any_element()
+            view.clone().into_any_element()
         });
 
         // After growth, follow-tail should have re-anchored to the new end.
@@ -2412,10 +2393,15 @@ mod test {
         assert_eq!(offset.item_ix, 7);
         assert_eq!(offset.offset_in_item, px(40.));
         assert!(state.is_following_tail());
+        state.splice(10..10, 1);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| view.into_any_element());
+        assert_eq!(state.logical_scroll_top().item_ix, 8);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(40.));
+        assert!(state.is_following_tail());
     }
 
     #[gpui::test]
-    fn test_pause_following_tail_reengages_when_still_at_bottom(cx: &mut TestAppContext) {
+    fn test_pause_following_tail_stays_paused_when_still_at_bottom(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
 
         // 10 items × 50px = 500px total, 200px viewport.
@@ -2440,9 +2426,6 @@ mod test {
         });
         assert!(state.is_following_tail());
 
-        // Pausing while the view is still at the bottom (e.g. a no-op zoom)
-        // must not strand follow-tail: the next layout has to re-engage so the
-        // invariant "at the bottom + new content => visible" is preserved.
         state.pause_following_tail();
         assert!(!state.is_following_tail());
 
@@ -2450,9 +2433,21 @@ mod test {
             view.into_any_element()
         });
         assert!(
-            state.is_following_tail(),
-            "pausing while at the bottom must re-engage follow-tail on the next layout"
+            !state.is_following_tail(),
+            "layout must not resume following without user scroll input"
         );
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(10.), px(0.))),
+            ..Default::default()
+        });
+        assert!(!state.is_following_tail());
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1.))),
+            ..Default::default()
+        });
+        assert!(state.is_following_tail());
     }
 
     #[gpui::test]
@@ -2511,17 +2506,70 @@ mod test {
             "a paused list must not re-engage while the frozen top is off the bottom"
         );
 
-        // Shrink back (zoom-out) so the frozen top once again reaches the
-        // bottom: follow-tail must re-engage on its own.
         item_height.set(50);
         state.remeasure();
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
             view.into_any_element()
         });
         assert!(
-            state.is_following_tail(),
-            "returning to the bottom must restore follow-tail"
+            !state.is_following_tail(),
+            "content shrinking to fit must not resume following"
         );
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_stays_paused_with_unmeasured_rows_below_viewport(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(50.)).w_full().into_any())
+                    .size_full()
+            }
+        }
+        let view = cx.update(|_, cx| cx.new(|_| TestView(state.clone())));
+        state.set_follow_mode(FollowMode::Tail);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| view.clone().into_any_element());
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
+            ..Default::default()
+        });
+        state.splice(16..20, 4);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| view.clone().into_any_element());
+        assert!(!state.is_following_tail());
+        assert_eq!(state.logical_scroll_top().item_ix, 12);
+        state.splice(20..20, 1);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| view.into_any_element());
+        assert!(!state.is_following_tail());
+        assert_eq!(state.logical_scroll_top().item_ix, 12);
+    }
+
+    #[gpui::test]
+    fn test_width_change_preserves_offscreen_height_estimates(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(50.)).w_full().into_any())
+                    .size_full()
+            }
+        }
+        let view = cx.update(|_, cx| cx.new(|_| TestView(state.clone())));
+        state.set_follow_mode(FollowMode::Tail);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| view.clone().into_any_element());
+        state.0.borrow_mut().measuring_behavior = super::ListMeasuringBehavior::Visible;
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
+            ..Default::default()
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(101.), px(200.)), |_, _| view.into_any_element());
+        assert_eq!(state.0.borrow().items.summary().height, px(1000.));
+        assert!(!state.is_following_tail());
+        assert_eq!(state.logical_scroll_top().item_ix, 12);
     }
 
     #[gpui::test]
@@ -2772,9 +2820,6 @@ mod test {
         );
     }
 
-    /// When the user scrolls away from the bottom during follow_tail,
-    /// follow_tail suspends. If they scroll back to the bottom, the
-    /// next paint should re-engage follow_tail using fresh measurements.
     #[gpui::test]
     fn test_follow_tail_reengages_when_scrolled_back_to_bottom(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
@@ -2816,9 +2861,7 @@ mod test {
             delta: ScrollDelta::Pixels(point(px(0.), px(-10000.))),
             ..Default::default()
         });
-
-        // After a paint, follow_tail should re-engage because the
-        // layout confirmed we're at the true bottom.
+        assert!(state.is_following_tail());
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
             view.clone().into_any_element()
         });

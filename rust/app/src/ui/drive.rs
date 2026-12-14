@@ -308,6 +308,10 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             let off = a.get("off").and_then(Value::as_bool) == Some(true);
             let next = if off { None } else { s("id") };
             let prev = ui(|u| std::mem::replace(&mut u.forced_hover, next.clone()));
+            if prev == next {
+                return true;
+            }
+            window.refresh();
             let hovers = ui(|u| u.hovers.iter().chain(u.hovers_last.iter()).map(|(i, st, en)| (i.clone(), st.clone(), en.clone())).collect::<Vec<_>>());
             if let Some(p) = prev.filter(|p| Some(p) != next.as_ref()) {
                 if let Some(end) = hovers.iter().find(|h| h.0 == p).and_then(|h| h.2.clone()) {
@@ -446,12 +450,18 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
             let by = a.get("by").and_then(Value::as_f64).map(|x| x as f32);
             let row = a.get("row").and_then(Value::as_u64).map(|r| r as usize);
             if let Some((state, _, _)) = ws.virtual_lists.get(&target) {
+                let before = state.logical_scroll_top();
+                let following = state.is_following_tail();
                 match (row, to.and_then(Value::as_str), by) {
                     (Some(r), _, _) => state.scroll_to_reveal_item(r),
                     (_, Some("bottom"), _) => state.scroll_to_end(),
                     (_, Some("top"), _) => state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) }),
                     (_, _, Some(d)) => state.scroll_by(px(d)),
                     _ => {}
+                }
+                let after = state.logical_scroll_top();
+                if before.item_ix != after.item_ix || before.offset_in_item != after.offset_in_item || following != state.is_following_tail() {
+                    window.refresh();
                 }
             } else if let Some(h) = ws.scroll_handles.get(&target).cloned() {
                 let max = h.max_offset();
@@ -476,9 +486,13 @@ pub(crate) fn dispatch(ws: &mut Workspace, name: &str, a: &Map<String, Value>, w
                 }
                 o.x = o.x.clamp(-max.x, px(0.));
                 o.y = o.y.clamp(-max.y, px(0.));
+                let before = h.offset();
                 h.set_offset(o);
                 if let Some(r) = row {
                     h.scroll_to_item(r);
+                }
+                if before != h.offset() || row.is_some() {
+                    window.refresh();
                 }
             } else {
                 ws.exprs.note(format!("ui.scroll: no scroll node or list `{target}` (inspect.json ui.scrolls)"));

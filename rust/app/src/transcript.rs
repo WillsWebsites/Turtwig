@@ -228,6 +228,7 @@ pub enum Item {
     Thinking { text: String },
     Tool { id: String, name: String, summary: String, input: Value, result: Option<String>, is_error: bool },
     Notice { text: String },
+    ModelSwitch { text: String },
     /** Where the agent starts a turn on its own (a subagent or background task reporting back): the
     transcript folds such turns (`chat.fold_background`). Draws nothing. */
     Wake,
@@ -242,6 +243,7 @@ pub fn is_quiet(text: &str) -> bool {
 #[derive(Default)]
 pub struct Transcript {
     pub lines: usize,
+    model_control_echo: bool,
     /** The first file line loaded (long chats load only their newest lines at first). */
     pub start: usize,
     pub items: Vec<Item>,
@@ -569,7 +571,7 @@ impl Transcript {
             return;
         }
         let kind = e.get("type").and_then(Value::as_str).unwrap_or("");
-        let model = if kind == "turn_context" { e["model"].as_str() } else if kind == "assistant" { e["message"]["model"].as_str() } else { None };
+        let model = if kind == "turn_context" || (kind == "system" && e["subtype"] == "model_switch") { e["model"].as_str() } else if kind == "assistant" { e["message"]["model"].as_str() } else { None };
         // "<synthetic>": a reply Claude Code made up itself (an error, an interruption), not a model's.
         if let Some(m) = model.filter(|m| !m.is_empty() && !m.starts_with('<')) {
             self.model = Some(m.to_string());
@@ -581,6 +583,17 @@ impl Transcript {
             return;
         }
         let content = &e["message"]["content"];
+        if kind == "system" && e["subtype"] == "model_switch" {
+            self.model_control_echo = true;
+        }
+        if kind == "user" && self.model_control_echo {
+            let text = content.as_str().unwrap_or("").trim_start();
+            if e["isMeta"] == true || text.starts_with("<command-name>/model</command-name>")
+                || text.starts_with("<command-name>/effort</command-name>") || text.starts_with("<local-command-stdout>") {
+                return;
+            }
+            self.model_control_echo = false;
+        }
         // Text Claude Code adds for the model (a slash command's expanded skill, caveats): never typed.
         if kind == "user" && e.get("isMeta").and_then(Value::as_bool) == Some(true) {
             if opts.meta {
@@ -700,7 +713,9 @@ impl Transcript {
             }
             "system" => {
                 if let Some(t) = e.get("content").and_then(Value::as_str) {
-                    if opts.errors && e.get("level").and_then(Value::as_str) == Some("error") {
+                    if e["subtype"] == "model_switch" {
+                        self.items.push(Item::ModelSwitch { text: t.to_string() });
+                    } else if opts.errors && e.get("level").and_then(Value::as_str) == Some("error") {
                         self.items.push(Item::Notice { text: t.to_string() });
                     }
                 }
@@ -710,6 +725,9 @@ impl Transcript {
     }
 
     fn user_text(&mut self, text: &str) {
+        let text = if text.starts_with("<turtwig_context>\n") {
+            text.split_once("\n</turtwig_context>\n\n").map(|(_, message)| message).unwrap_or(text)
+        } else { text };
         let t = text.trim();
         // A slash command shows as what was typed ("/loop /ship-feature X"), not its markup.
         if let Some(name) = between(t, "<command-name>", "</command-name>") {
@@ -1191,5 +1209,29 @@ mod model_tests {
         assert_eq!(t.model.as_deref(), Some("claude-opus-5-5"));
         t.append(2, &[json!({"type": "turn_context", "model": "gpt-6-sol"})]);
         assert_eq!(t.model.as_deref(), Some("gpt-6-sol"));
+    }
+}
+
+#[cfg(test)]
+mod model_switch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn switching_keeps_history_and_hides_context_from_the_users_message() {
+        let mut t = Transcript::default();
+        t.append(0, &[
+            json!({"type": "user", "message": {"content": "Original request"}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Original answer"}], "model": "old-model"}}),
+            json!({"type": "system", "subtype": "model_switch", "content": "Switched from old-model to new-model", "model": "new-model"}),
+            json!({"type": "user", "message": {"content": "<command-name>/model</command-name><command-args>new-model</command-args>"}}),
+            json!({"type": "user", "message": {"content": "<local-command-stdout>Set model to new-model</local-command-stdout>"}}),
+            json!({"type": "user", "message": {"content": [{"type": "text", "text": "<turtwig_context>\nPortable history\n</turtwig_context>\n\nContinue here"}]}}),
+        ]);
+        assert_eq!(t.model.as_deref(), Some("new-model"));
+        assert_eq!(t.items.len(), 4);
+        assert!(matches!(&t.items[0], Item::User { text } if text == "Original request"));
+        assert!(t.items.iter().any(|i| matches!(i, Item::ModelSwitch { text } if text.contains("Switched from"))));
+        assert!(matches!(t.items.last(), Some(Item::User { text }) if text == "Continue here"));
     }
 }

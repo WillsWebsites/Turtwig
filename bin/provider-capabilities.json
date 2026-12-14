@@ -1,0 +1,29 @@
+{
+  "claude": {
+    "structured": true,
+    "resume": true,
+    "fork": true,
+    "steering": false,
+    "history_injection": false,
+    "permission_modes": {
+      "default": {}, "manual": {}, "acceptEdits": {}, "edits": {},
+      "plan": {}, "auto": {}, "bypassPermissions": {}
+    }
+  },
+  "codex": {
+    "structured": true,
+    "resume": true,
+    "fork": true,
+    "steering": true,
+    "history_injection": false,
+    "minimum_cli": "0.177.3",
+    "permission_modes": {
+      "default": {"approvalPolicy": "untrusted", "sandbox": "workspace-write", "approvalsReviewer": "user"},
+      "manual": {"approvalPolicy": "untrusted", "sandbox": "workspace-write", "approvalsReviewer": "user"},
+      "acceptEdits": {"approvalPolicy": "on-request", "sandbox": "workspace-write", "approvalsReviewer": "user"},
+      "edits": {"approvalPolicy": "on-request", "sandbox": "workspace-write", "approvalsReviewer": "user"},
+      "auto": {"approvalPolicy": "on-request", "sandbox": "workspace-write", "approvalsReviewer": "auto_review"},
+      "bypassPermissions": {"approvalPolicy": "never", "sandbox": "danger-full-access", "approvalsReviewer": "user"}
+    }
+  }
+}

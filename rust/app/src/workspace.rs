@@ -272,6 +272,10 @@ pub struct Workspace {
     pub(crate) palette_open: bool,
     /** Where typing goes this frame (`focus_area`), as `.app.focus_area`. */
     focus_now: &'static str,
+    /** ⌘ is down this frame, as `.app.cmd_held` (settings show shortcut hints while it is). */
+    cmd_held: bool,
+    /** ⌥ alone is down (no ⌘ or ⌃), as `.app.alt_held` (tiles show their ⌥ jump keys while it is). */
+    alt_held: bool,
     nav_at: usize,
     nav_jumping: bool,
     /** This view, for click handlers built without a `cx` (message actions). */
@@ -391,7 +395,8 @@ pub struct Workspace {
     /** Whether the node being drawn sits in a row (else a column): which way a region takes its content's size. */
     pub(crate) in_row: bool,
     /** The context each virtual list was last measured against. */
-    pub(crate) list_generations: HashMap<String, (u64, u64)>,
+    /** Per virtual list: the settings revision and a hash of each row's data when its rows were last measured. */
+    pub(crate) list_generations: HashMap<String, (u64, Vec<u64>)>,
     pub(crate) anim_epoch: std::time::Instant,
     /** Each chat's transcript list: only the rows on screen are built and laid out. */
     pub(crate) lists: HashMap<String, TranscriptList>,
@@ -468,9 +473,6 @@ pub struct Workspace {
     settings_val: Val,
     layout_val: std::cell::RefCell<Option<(u64, Val)>>,
     pub(crate) notify_count: u64,
-    /** Updates made to the workspace when this frame began drawing it: unchanged, a view inside it (a
-    scrolled list, a terminal) asked for the frame, so regions holding built-ins can be reused. */
-    pub(crate) updates: u64,
     badge: Option<String>,
     dock_icon: Option<Vec<u8>>,
     pub(crate) diff_collapsed: HashSet<String>,
@@ -484,10 +486,6 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // The window keeps the workspace as drawn until it changes (see main.rs `Shell`): every update
-        // of it draws it again, notified or not.
-        let me = cx.entity_id();
-        cx.redraw_on_update(me);
         let fresh = !settings::path().exists() || crate::baseline::fresh_install();
         let (settings, settings_error) = match settings::load() {
             Ok(s) => (s, None),
@@ -617,6 +615,8 @@ impl Workspace {
             dialog: None,
             palette_open: false,
             focus_now: "",
+            cmd_held: false,
+            alt_held: false,
             nav_at: 0,
             nav_jumping: false,
             sub_chats: vec![],
@@ -753,7 +753,6 @@ impl Workspace {
             window_dirty: false,
             hosts_dirty: false,
             notify_count: 0,
-            updates: 0,
             badge: None,
             dock_icon: None,
             diff_collapsed: HashSet::new(),
@@ -770,6 +769,13 @@ impl Workspace {
         let me = cx.entity().downgrade();
         ws._subscriptions.push(cx.intercept_keystrokes(move |e, window, cx| {
             let k = &e.keystroke;
+            // Keys marked `before_input` run ahead of the focused text box's own bindings (⌥⌘↑ would
+            // otherwise add a cursor in a message box instead of moving the tile).
+            let pressed = k.unparse();
+            if me.update(cx, |ws, cx| ws.run_key_before_input(&pressed, window, cx)).unwrap_or(false) {
+                cx.stop_propagation();
+                return;
+            }
             let key = match (k.key.as_str(), k.modifiers.modified(), k.modifiers.shift && !k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt) {
                 ("backspace" | "left" | "right", false, _) => k.key.as_str(),
                 ("enter", _, true) => "newline",
@@ -1085,6 +1091,7 @@ impl Workspace {
         if !self.scripts.as_ref().is_some_and(|s| s.any()) {
             return;
         }
+        let revision = self.ctx_rev;
         let ctx = self.script_context();
         let gen = self.script_context_gen();
         let Some(scripts) = self.scripts.as_mut() else { return };
@@ -1092,7 +1099,12 @@ impl Workspace {
         for m in outs {
             self.script_out(m, window, cx);
         }
-        cx.notify();
+        if !self.pending_script.is_empty() || !self.pending_events.is_empty() || !self.pending_actions.is_empty() {
+            cx.defer_in(window, |ws, window, cx| ws.flush(window, cx));
+        }
+        if self.ctx_rev != revision {
+            cx.notify();
+        }
     }
 
     fn script_out(&mut self, m: Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -1100,10 +1112,12 @@ impl Workspace {
         match m["type"].as_str().unwrap_or("") {
             "do" => self.run_action(&m["action"], window, cx),
             "data" => {
-                self.ctx_rev += 1;
                 if let Some(n) = m["name"].as_str() {
-                    self.script_data.insert(n.to_string(), m["value"].clone());
-                    self.bridge_sdk_script_data();
+                    if self.script_data.get(n) != Some(&m["value"]) {
+                        self.script_data.insert(n.to_string(), m["value"].clone());
+                        self.ctx_rev += 1;
+                        self.bridge_sdk_script_data();
+                    }
                 }
             }
             "timer" => {
@@ -1172,8 +1186,10 @@ impl Workspace {
                 self.script_call(&name, m["args"].clone(), id, window, cx);
             }
             "patch" => {
-                self.overlay.patches.extend(m["ops"].as_array().cloned().unwrap_or_default());
-                self.apply_overlay();
+                if let Some(ops) = m["ops"].as_array().filter(|ops| !ops.is_empty()) {
+                    self.overlay.patches.extend(ops.iter().cloned());
+                    self.apply_overlay();
+                }
             }
             "key" | "command" => {
                 let item = m[m["type"].as_str().unwrap_or("")].clone();
@@ -1876,7 +1892,15 @@ impl Workspace {
     }
 
     pub(crate) fn set_state(&mut self, key: String, value: Value) {
-        self.ctx_rev += 1;
+        let next = if value.is_null() { self.settings.state.get(&key) } else { Some(&value) };
+        let changed = self.state.get(&key) != next;
+        let persisted = if value.is_null() { self.user_state.contains_key(&key) } else { self.user_state.get(&key) != Some(&value) };
+        if !changed && !persisted {
+            return;
+        }
+        if changed {
+            self.ctx_rev += 1;
+        }
         let regroup = key == "sidebar_projects" || key == "moving";
         // null forgets the key: back to the settings' starting value, if any.
         if value.is_null() {
@@ -1890,7 +1914,7 @@ impl Workspace {
             self.user_state.insert(key, value);
         }
         self.save_state();
-        if regroup {
+        if regroup && changed {
             self.merge_models();
         }
     }
@@ -2026,15 +2050,7 @@ impl Workspace {
                 t.set_live(message.as_ref());
                 // A reply being written redraws the regions showing that transcript, not the window: the
                 // context (last_message) catches up with the next model event.
-                let regions: Vec<String> = self.transcript_regions.get(&chat_id).into_iter().flatten().cloned().collect();
-                if regions.is_empty() {
-                    self.ctx_rev += 1;
-                    cx.notify();
-                } else {
-                    for r in regions {
-                        self.notify_owner(&r, cx);
-                    }
-                }
+                self.notify_transcript(&chat_id, cx);
             }
             Incoming::Event(Event::TermOutput { term_id, data }) => {
                 if let Some(t) = self.term_by_id.get(&(host.to_string(), term_id)).cloned() {
@@ -2391,6 +2407,7 @@ impl Workspace {
             | Call::ChatArchive { chat_id }
             | Call::ChatRename { chat_id, .. }
             | Call::ChatSend { chat_id, .. }
+            | Call::ChatDelivery { chat_id, .. }
             | Call::ChatControl { chat_id, .. }
             | Call::ChatAnswer { chat_id, .. }
             | Call::ChatKeys { chat_id, .. } => self.host_of_chat(chat_id),
@@ -2813,6 +2830,8 @@ impl Workspace {
                 "removed_projects": removed,
                 "notifications": self.notices,
                 "window": {"width": self.window_size.0, "height": self.window_size.1},
+                "pid": std::process::id(),
+                "build_id": env!("TURTWIG_BUILD_ID"),
                 "hooks": self.hooks,
                 "host_errors": host_errors,
                 "local_host": self.local_host(),
@@ -2829,6 +2848,8 @@ impl Workspace {
                     "values": d.view.then(|| (0..d.labels.len()).map(|i| self.state.get(&format!("dialog_field:{i}")).map(crate::ui::render::value_text).unwrap_or_default()).collect::<Vec<_>>())})),
                 "palette_open": self.palette_open,
                 "focus_area": self.focus_now,
+                "cmd_held": self.cmd_held,
+                "alt_held": self.alt_held,
                 "nav": {"back": self.can_navigate(-1), "forward": self.can_navigate(1), "at": self.nav_at,
                         "visits": self.nav.iter().map(|(w, c)| json!({"worktree": w, "chat": c})).collect::<Vec<_>>()},
                 "dragging": self.dragging,
@@ -2845,6 +2866,7 @@ impl Workspace {
             "data": self.script_data,
             "designer": {
                 "working": self.designer.working,
+                "model": crate::designer::model(),
                 "attachments": self.attachments_json(crate::designer::CHAT_ID),
                 "activity": if self.designer.working { self.transcripts.get(crate::designer::CHAT_ID).map(|t| t.activity()).unwrap_or_default() } else { String::new() },
                 "has_messages": self.transcripts.get(crate::designer::CHAT_ID).map(|t| !t.items.is_empty()).unwrap_or(false),
@@ -2901,6 +2923,7 @@ impl Workspace {
                 Item::Assistant { text } => json!({"kind": "assistant", "text": cut(text)}),
                 Item::Thinking { text } => json!({"kind": "thinking", "text": cut(text)}),
                 Item::Notice { text } => json!({"kind": "notice", "text": cut(text)}),
+                Item::ModelSwitch { text } => json!({"kind": "model_switch", "text": cut(text)}),
                 Item::Image { .. } => json!({"kind": "image"}),
                 Item::Wake => json!({"kind": "wake"}),
                 Item::Tool { name, summary, result, is_error, .. } => json!({"kind": "tool", "tool": name, "summary": summary, "text": result.as_deref().map(cut), "is_error": is_error, "done": result.is_some()}),
@@ -3097,7 +3120,7 @@ impl Workspace {
                 o.insert("state".into(), json!("offline"));
             }
             // The model its newest reply came from, else the one it was started with (null: the agent's default).
-            let used = self.transcripts.get(&c.id).and_then(|t| t.model.clone()).or_else(|| self.dropped.get(&c.id).and_then(|d| d.1.clone())).or_else(|| c.model.clone());
+            let used = c.model.clone().or_else(|| self.transcripts.get(&c.id).and_then(|t| t.model.clone())).or_else(|| self.dropped.get(&c.id).and_then(|d| d.1.clone()));
             o.insert("model_used".into(), json!(used));
         }
         v
@@ -3136,52 +3159,7 @@ impl Workspace {
                 seen.push(chat.id.clone());
             }
             if !self.watching.contains(&chat.id) {
-                self.watching.insert(chat.id.clone());
-                let from = self.transcripts.get(&chat.id).map(|t| t.lines).unwrap_or(0);
-                let remote = self.route(&Call::TranscriptUnwatch { chat_id: chat.id.clone() });
-                let id = chat.id.clone();
-                // Only the newest `chat.transcript_tail` entries on first load (dispatcher transcripts run to 80MB),
-                // the last `transcript_first` of them first, to show sooner; the rest come right after.
-                let n = |k: &str| self.settings.chat.get(k).and_then(Value::as_u64).map(|n| n as usize);
-                let (all, first) = (n("transcript_tail"), n("transcript_first"));
-                let tail = first.zip(all).map(|(f, a)| f.min(a)).or(all).filter(|_| from == 0);
-                let rest = all.zip(tail).map(|(a, t)| a - t).filter(|r| *r > 0);
-                let remote_host = !self.is_local_host(&chat.host);
-                cx.spawn(async move |this, cx| {
-                    let asked = std::time::Instant::now();
-                    if let Ok(v) = remote.call(Call::TranscriptRead { chat_id: id.clone(), from, tail, before: None }).await {
-                        let fetched = asked.elapsed();
-                        let entries = v["entries"].as_array().cloned().unwrap_or_default();
-                        let start = v["from"].as_u64().unwrap_or(from as u64) as usize;
-                        this.update(cx, |ws, cx| {
-                            let t = std::time::Instant::now();
-                            ws.transcripts.entry(id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&id)).append(start, &entries);
-                            ws.perf.borrow_mut().fetched(&id, fetched, t.elapsed(), entries.len());
-                            if let Some(page) = rest.filter(|_| start > 0) {
-                                // Over a slow link the rest waits a moment, and only if the chat's still shown,
-                                // so switching through chats doesn't queue big pages ahead of the next one's first.
-                                let wait = if remote_host { ws.settings.num("chat.transcript_rest_delay_ms", 1500.) } else { 0. };
-                                if wait <= 0. {
-                                    ws.load_earlier(&id, Some(page), cx);
-                                } else {
-                                    let id = id.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
-                                        let _ = this.update(cx, |ws, cx| {
-                                            if ws.current_chat().is_some_and(|c| c.id == id) {
-                                                ws.load_earlier(&id, Some(page), cx);
-                                            }
-                                        });
-                                    })
-                                    .detach();
-                                }
-                            }
-                            cx.notify();
-                        })
-                        .ok();
-                    }
-                })
-                .detach();
+                self.watch_transcript(&chat.id, cx);
             }
             self.ensure_composer(&chat.id, window, cx);
         }
@@ -3195,6 +3173,62 @@ impl Workspace {
             let view = cx.new(|cx| TerminalView::new(remote, host, None, Some(path.clone()), &ts, cx));
             self.terminals.insert(w.path.clone(), view);
         }
+    }
+
+    /** Starts loading a chat's transcript and following it (`TranscriptRead`), unless already watching. The
+    selected chat comes here from `sync_selection`; a tile's chat from `transcript_view`, which covers chats
+    that belong to no worktree (designer handoffs run in the settings folder) and are never "current". */
+    pub(crate) fn watch_transcript(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if self.watching.contains(chat_id) {
+            return;
+        }
+        let Some(host) = self.chat(chat_id).map(|c| c.host.clone()) else { return };
+        self.watching.insert(chat_id.to_string());
+        let from = self.transcripts.get(chat_id).map(|t| t.lines).unwrap_or(0);
+        let remote = self.route(&Call::TranscriptUnwatch { chat_id: chat_id.to_string() });
+        let id = chat_id.to_string();
+        // Only the newest `chat.transcript_tail` entries on first load (dispatcher transcripts run to 80MB),
+        // the last `transcript_first` of them first, to show sooner; the rest come right after.
+        let n = |k: &str| self.settings.chat.get(k).and_then(Value::as_u64).map(|n| n as usize);
+        let (all, first) = (n("transcript_tail"), n("transcript_first"));
+        let tail = first.zip(all).map(|(f, a)| f.min(a)).or(all).filter(|_| from == 0);
+        let rest = all.zip(tail).map(|(a, t)| a - t).filter(|r| *r > 0);
+        let remote_host = !self.is_local_host(&host);
+        cx.spawn(async move |this, cx| {
+            let asked = std::time::Instant::now();
+            if let Ok(v) = remote.call(Call::TranscriptRead { chat_id: id.clone(), from, tail, before: None }).await {
+                let fetched = asked.elapsed();
+                let entries = v["entries"].as_array().cloned().unwrap_or_default();
+                let start = v["from"].as_u64().unwrap_or(from as u64) as usize;
+                this.update(cx, |ws, cx| {
+                    let t = std::time::Instant::now();
+                    ws.transcripts.entry(id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&id)).append(start, &entries);
+                    ws.perf.borrow_mut().fetched(&id, fetched, t.elapsed(), entries.len());
+                    if let Some(page) = rest.filter(|_| start > 0) {
+                        // Over a slow link the rest waits a moment, and only if the chat's still shown,
+                        // so switching through chats doesn't queue big pages ahead of the next one's first.
+                        let wait = if remote_host { ws.settings.num("chat.transcript_rest_delay_ms", 1500.) } else { 0. };
+                        if wait <= 0. {
+                            ws.load_earlier(&id, Some(page), cx);
+                        } else {
+                            let id = id.clone();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(Duration::from_millis(wait as u64)).await;
+                                let _ = this.update(cx, |ws, cx| {
+                                    if ws.current_chat().is_some_and(|c| c.id == id) {
+                                        ws.load_earlier(&id, Some(page), cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /** Remembers a worktree's open tab across restarts (`state.active_tabs`, {path: chat id}, for the
@@ -3675,15 +3709,30 @@ impl Workspace {
                 let id = self.term_active(&path);
                 if let Some(t) = self.terminals.get(&Self::term_key(&path, &id)).cloned() {
                     let h = t.read(cx).focus_handle(cx);
+                    if h.is_focused(window) {
+                        return;
+                    }
                     h.focus(window, cx);
+                } else {
+                    return;
                 }
             }
-            "none" => self.focus.focus(window, cx),
+            "none" => {
+                if self.focus.is_focused(window) {
+                    return;
+                }
+                self.focus.focus(window, cx);
+            }
             _ => {
                 let Some(id) = chat else { return };
                 self.ensure_composer(&id, window, cx);
                 if let Some(c) = self.composers.get(&id).cloned() {
+                    if c.read(cx).focus_handle(cx).is_focused(window) {
+                        return;
+                    }
                     c.update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    return;
                 }
             }
         }
@@ -3869,7 +3918,7 @@ impl Workspace {
         self.just_sent.insert(id.to_string(), std::time::Instant::now());
         self.apply_just_sent();
         self.transcripts.entry(id.to_string()).or_default().echo(&text);
-        let call = Call::ChatSend { chat_id: id.to_string(), text: text.clone() };
+        let call = Call::ChatSend { chat_id: id.to_string(), text: text.clone(), delivery_id: Some(agent_box_protocol::delivery_id()) };
         let remote = self.route(&call);
         let id = id.to_string();
         cx.spawn_in(window, async move |this, cx| {
@@ -3879,7 +3928,11 @@ impl Workspace {
                         t.unecho(&text);
                     }
                     ws.just_sent.remove(&id);
-                    ws.queued.entry(id.clone()).or_default().insert(0, text.clone());
+                    if e.to_string().contains("DELIVERY_UNCERTAIN") {
+                        ws.pending_actions.push(json!({"do": "composer.set", "chat": id, "text": text}));
+                    } else {
+                        ws.queued.entry(id.clone()).or_default().insert(0, text.clone());
+                    }
                     ws.ctx_rev += 1;
                     let msg = ws.tr("send_failed", "Couldn't send: {why}", &[("why", &e.to_string())]);
                     ws.toast(msg, window, cx);
@@ -4289,6 +4342,7 @@ impl Workspace {
             self.send_chat(id, text, window, cx);
         }
         self.jump_to_latest(id);
+        self.notify_transcript(id, cx);
         self.recall.remove(id);
         state.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
@@ -4321,6 +4375,8 @@ impl Workspace {
     pub(crate) fn start_chat(&mut self, call: Call, select: bool, cx: &mut Context<Self>) {
         let remote = self.route(&call);
         self.status = self.tr("starting_chat", "Starting a chat…", &[]);
+        self.ctx_rev += 1;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let res = remote.call(call).await;
             this.update(cx, |ws, cx| {
@@ -4336,6 +4392,7 @@ impl Workspace {
                         ws.starting = None;
                     }
                 }
+                ws.ctx_rev += 1;
                 cx.notify();
             })
             .ok();
@@ -4473,6 +4530,7 @@ impl Workspace {
         }
         let (done, view, n) = (d.done.clone(), d.view, d.labels.len());
         self.dialog = None;
+        self.ctx_rev += 1;
         if view {
             self.clear_dialog_fields(n);
         }
@@ -4494,6 +4552,7 @@ impl Workspace {
     pub(crate) fn cancel_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
         if let Some(d) = self.dialog.take() {
+            self.ctx_rev += 1;
             if d.view {
                 self.clear_dialog_fields(d.labels.len());
             } else {
@@ -4704,11 +4763,16 @@ impl Workspace {
     /** `palette.move {by}`, `palette.confirm {index?}` (an entry's `index`, default the highlighted one), `palette.close`. */
     pub(crate) fn palette_action(&mut self, name: &str, a: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
+        let revision = self.ctx_rev;
         match name {
             "palette.move" => {
                 let n = self.palette_matches().len().max(1) as i64;
                 if let Some(p) = self.palette_view.as_mut() {
-                    p.selected = ((p.selected as i64 + a.get("by").and_then(Value::as_i64).unwrap_or(1)).rem_euclid(n)) as usize;
+                    let selected = ((p.selected as i64 + a.get("by").and_then(Value::as_i64).unwrap_or(1)).rem_euclid(n)) as usize;
+                    if selected != p.selected {
+                        p.selected = selected;
+                        self.ctx_rev += 1;
+                    }
                 }
             }
             "palette.confirm" => {
@@ -4723,6 +4787,7 @@ impl Workspace {
                 self.close_palette(window, cx);
                 if let Some(action) = pick {
                     self.pending_actions.push(action);
+                    cx.defer_in(window, |ws, window, cx| ws.flush(window, cx));
                 }
             }
             _ => {
@@ -4730,15 +4795,20 @@ impl Workspace {
                     self.close_palette(window, cx);
                 } else if self.palette_open {
                     self.palette_open = false;
+                    self.ctx_rev += 1;
                     window.close_dialog(cx);
                 }
             }
         }
-        self.ctx_rev += 1;
-        cx.notify();
+        if self.ctx_rev != revision {
+            cx.notify();
+        }
     }
 
     fn close_palette(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.palette_view.is_none() && !self.palette_open && !self.state.contains_key("palette_query") {
+            return;
+        }
         self.palette_view = None;
         self.palette_open = false;
         self.state.remove("palette_query");
@@ -4857,6 +4927,10 @@ impl Workspace {
             let overlay = if designer { self.drop_overlay(crate::designer::CHAT_ID, cx) } else { None };
             return div().relative().size_full().flex().items_center().justify_center().child(style::apply(div(), &st("empty"), &theme).child(empty)).children(overlay).into_any_element();
         };
+        // A tile's chat may belong to no worktree, so selection never loads it: load it here.
+        if !designer && self.connected && !self.watching.contains(&chat_id) {
+            self.watch_transcript(&chat_id, cx);
+        }
         let working = if designer { self.designer.working } else { self.chat(&chat_id).map(|c| c.state == "working").unwrap_or(false) };
         let state = self.sync_list(&chat_id, working);
         if !designer && !state.is_following_tail() && state.item_count() > 0 && state.logical_scroll_top().item_ix <= self.settings.num("chat.load_earlier_within", 0.) as usize && self.transcripts.get(&chat_id).is_some_and(|t| t.start > 0) {
@@ -4890,7 +4964,12 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(move |ws, e: &MouseUpEvent, _, cx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(move |ws, e: &MouseUpEvent, window, cx| {
+                // A plain click selects nothing: redrawing the window for it (every region holding a
+                // built-in) made the transcript flicker. Only a release that leaves text selected shows the tip.
+                if !gpui_kit::base::TextSelection::has_selection(window, cx) || gpui_kit::base::TextSelection::selected_text(window, cx).trim().is_empty() {
+                    return;
+                }
                 ws.select_tip = Some(crate::ui::quote_view::SelectTip { chat: tip_chat.clone(), at: e.position, text: String::new() });
                 cx.notify();
             }))
@@ -5004,8 +5083,15 @@ impl Workspace {
                 // the unchanged run at the start and at the end keep their measured heights.
                 let keep = l.sigs.iter().zip(&sigs).take_while(|(a, b)| a == b).count().min(old).min(new);
                 let tail = l.sigs[keep..].iter().rev().zip(sigs[keep..].iter().rev()).take_while(|(a, b)| a == b).count().min(old - keep).min(new - keep);
-                l.state.splice(keep..old - tail, new - keep - tail);
-                restore = reading.is_some_and(|t| t.item_ix >= keep && t.item_ix < old - tail);
+                if l.blocks.as_ref() == &blocks {
+                    if keep < old - tail {
+                        l.state.remeasure_items(keep..old - tail);
+                    }
+                    restore = false;
+                } else {
+                    l.state.splice(keep..old - tail, new - keep - tail);
+                    restore = reading.is_some_and(|t| t.item_ix >= keep && t.item_ix < old - tail);
+                }
             } else {
                 l.state.reset(new);
                 if follow != "never" && reading.is_none() {
@@ -5060,35 +5146,32 @@ impl Workspace {
     }
 
     /** Scrolls a chat to its newest message and keeps it there (unless `chat.follow` is "never"). */
-    pub(crate) fn jump_to_latest(&mut self, chat_id: &str) {
+    pub(crate) fn jump_to_latest(&mut self, chat_id: &str) -> bool {
         let never = self.follow_mode() == "never";
         if let Some(l) = self.lists.get_mut(chat_id) {
+            let at_latest = if never { l.state.is_scrolled_to_end() == Some(true) } else { l.state.is_following_tail() };
+            if !l.unseen && at_latest {
+                return false;
+            }
             if never {
                 l.state.scroll_to_end();
             } else {
                 l.state.set_follow_mode(FollowMode::Tail);
             }
             l.unseen = false;
+            return true;
         }
+        false
     }
 
     /** The chip over a transcript scrolled up from the bottom: "New messages" once more arrive, and a click
     jumps to the newest. Look: settings `chat.jump`; `chat.jump_labels` {new, latest}; false hides it. */
-    fn jump_chip(&mut self, chat_id: &str, state: &ListState, theme: &Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn jump_chip(&mut self, chat_id: &str, state: &ListState, theme: &Map<String, Value>, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.settings.chat.get("jump").and_then(Value::as_bool) == Some(false) {
             return None;
         }
         let unseen = self.lists.get(chat_id).is_some_and(|l| l.unseen);
         let away = !state.is_following_tail() && state.is_scrolled_to_end() != Some(true) && state.item_count() > 0;
-        if away {
-            // Layout picks following back up when the view is at the bottom (or everything fits); redraw then.
-            let (s, view) = (state.clone(), cx.entity().downgrade());
-            window.on_next_frame(move |_, cx| {
-                if s.is_following_tail() {
-                    let _ = view.update(cx, |_, cx| cx.notify());
-                }
-            });
-        }
         if !away && !unseen {
             return None;
         }
@@ -5102,8 +5185,10 @@ impl Workspace {
             .child(gpui_kit::component::Icon::empty().path(format!("icons/{}.svg", self.settings.get("chat.jump_icon").and_then(Value::as_str).unwrap_or("arrow-down"))).size(px(self.settings.num("chat.jump_icon_size", 13.) as f32)))
             .child(text)
             .on_click(cx.listener(move |ws, _, _, cx| {
-                ws.jump_to_latest(&id);
-                cx.notify();
+                if ws.jump_to_latest(&id) {
+                    ws.notify_transcript(&id, cx);
+                    cx.notify();
+                }
             }));
         Some(div().absolute().bottom(px(self.settings.num("chat.jump_bottom", 14.) as f32)).left_0().right_0().flex().justify_center().child(chip).into_any_element())
     }
@@ -5417,6 +5502,30 @@ impl Workspace {
             .into_any_element()
     }
 
+    /** Runs a settings key marked `before_input` (from the keystroke interceptor, before the focused
+    input's own bindings). Its `not_in` and `if` apply as usual. True when one ran. */
+    fn run_key_before_input(&mut self, pressed: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.settings.keys.iter().any(|k| k.get("before_input").and_then(Value::as_bool) == Some(true) && k.get("key").and_then(Value::as_str) == Some(pressed)) {
+            return false;
+        }
+        let area = self.focus_area(window, cx);
+        let candidates: Vec<Value> = self
+            .settings
+            .keys
+            .iter()
+            .filter(|k| k.get("before_input").and_then(Value::as_bool) == Some(true) && k.get("key").and_then(Value::as_str) == Some(pressed))
+            .filter(|k| !k.get("not_in").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(area))))
+            .cloned()
+            .collect();
+        let ctx = self.context();
+        let Some(k) = candidates.into_iter().rev().find(|k| k.get("if").and_then(Value::as_str).is_none_or(|cond| self.exprs.truthy(cond, &ctx))) else {
+            return false;
+        };
+        let action = self.exprs.resolve_action(k.get("do").unwrap_or(&Value::Null), &ctx);
+        self.run_action(&action, window, cx);
+        true
+    }
+
     fn handle_keys(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let pressed = e.keystroke.unparse();
         if self.image_view.is_some() && pressed == "escape" {
@@ -5461,6 +5570,8 @@ impl Workspace {
             .keys
             .iter()
             .filter(|k| k.get("key").and_then(Value::as_str) == Some(pressed.as_str()) && !k.get("not_in").and_then(Value::as_array).is_some_and(|l| l.iter().any(|x| x.as_str() == Some(area))))
+            // Those already ran in the keystroke interceptor (GPUI still calls this listener afterwards).
+            .filter(|k| k.get("before_input").and_then(Value::as_bool) != Some(true))
             .cloned()
             .collect();
         if candidates.is_empty() {
@@ -5481,7 +5592,6 @@ impl Render for Workspace {
         let started = std::time::Instant::now();
         self.perf.borrow_mut().renders += 1;
         self.perf.borrow_mut().spans.insert("fingerprints", 0.);
-        self.updates = cx.updates_of(cx.entity_id());
         crate::ui::anim::set_fps(if self.motion.borrow().enabled { self.settings.motion.get("animation_fps").and_then(Value::as_f64).unwrap_or(60.) } else { 0. });
         crate::ui::anim::clear("");
         self.thumbs.clear("");
@@ -5535,6 +5645,17 @@ impl Render for Workspace {
         let area = self.focus_area(window, cx);
         if area != self.focus_now {
             self.focus_now = area;
+            self.ctx_rev += 1;
+        }
+        let mods = window.modifiers();
+        let cmd = mods.platform;
+        if cmd != self.cmd_held {
+            self.cmd_held = cmd;
+            self.ctx_rev += 1;
+        }
+        let alt = alt_alone(&mods);
+        if alt != self.alt_held {
+            self.alt_held = alt;
             self.ctx_rev += 1;
         }
         let dragging = cx.has_active_drag();
@@ -5633,6 +5754,11 @@ impl Render for Workspace {
             .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
             .capture_any_mouse_up(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
             .on_key_down(cx.listener(Self::type_to_focus))
+            .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _, cx| {
+                if e.modifiers.platform != ws.cmd_held || alt_alone(&e.modifiers) != ws.alt_held {
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|ws, _: &OpenSettings, w, cx| ws.open_settings(w, cx)))
             .on_action(cx.listener(|ws, _: &Palette, w, cx| ws.open_palette(w, cx)))
             .on_action(cx.listener(|ws, item: &MenuBarItem, w, cx| match MENU_ACTIONS.with(|a| a.borrow().get(&item.id).cloned()) {
@@ -6295,7 +6421,7 @@ fn block_sig(items: &[Item], b: &crate::ui::trace_view::Block) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut one = |i: usize| match items.get(i) {
         Some(Item::Tool { id, result, is_error, .. }) => (1u8, id.len(), result.as_ref().map(|r| r.len() + 1).unwrap_or(0), *is_error).hash(&mut h),
-        Some(Item::User { text }) | Some(Item::Assistant { text }) | Some(Item::Thinking { text }) | Some(Item::Notice { text }) => (2u8, i, text.len()).hash(&mut h),
+        Some(Item::User { text }) | Some(Item::Assistant { text }) | Some(Item::Thinking { text }) | Some(Item::Notice { text }) | Some(Item::ModelSwitch { text }) => (2u8, i, text.len()).hash(&mut h),
         Some(Item::Image { data, .. }) => (3u8, data.len()).hash(&mut h),
         Some(Item::Wake) => 4u8.hash(&mut h),
         None => 0u8.hash(&mut h),
@@ -6373,4 +6499,9 @@ pub(crate) struct PendingMove {
     pub before: Option<String>,
     pub host_before: Option<String>,
     pub at: std::time::Instant,
+}
+
+/** ⌥ is down without ⌘ or ⌃ (⇧ allowed): `.app.alt_held`. */
+fn alt_alone(m: &Modifiers) -> bool {
+    m.alt && !m.platform && !m.control
 }

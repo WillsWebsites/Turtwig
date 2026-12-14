@@ -621,11 +621,12 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
             last_activity: last,
             tmux,
             suggestion,
-            agent,
+            agent: v.pointer("/selection/agent").and_then(Value::as_str).unwrap_or(&agent).to_string(),
             session: s("session_id"),
             repo: s("repo"),
             base: s("base"),
-            model: snap.filter(|_| is_sdk).and_then(|x| x.model.clone()).or_else(|| s("model")),
+            model: if v["selection"].is_object() { v["selection"]["model"].as_str().map(str::to_string) }
+                else { snap.filter(|_| is_sdk).and_then(|x| x.model.clone()).or_else(|| s("model")) },
             parent: s("parent"),
             feature: s("feature"),
             created_at: s("created_at"),
@@ -635,8 +636,13 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
             status_line: activity,
             screen,
             transport: if is_sdk { "sdk".into() } else { "tui".into() },
+            capabilities: crate::agents::capabilities(&agent, if is_sdk { "sdk" } else { "tui" }),
             mode: snap.filter(|_| is_sdk).and_then(|x| x.mode.clone()).or_else(|| s("mode")),
-            effort: snap.filter(|_| is_sdk).and_then(|x| x.effort.clone()).or_else(|| s("effort")),
+            effort_levels: crate::agents::effort_levels(
+                v.pointer("/selection/agent").and_then(Value::as_str).unwrap_or(&agent),
+                if v["selection"].is_object() { v["selection"]["model"].as_str() } else { snap.filter(|_| is_sdk).and_then(|x| x.model.as_deref()).or_else(|| v["model"].as_str()) }),
+            effort: if v["selection"].is_object() { v["selection"]["effort"].as_str().map(str::to_string) }
+                else { snap.filter(|_| is_sdk).and_then(|x| x.effort.clone()).or_else(|| s("effort")) },
         });
     }
     out

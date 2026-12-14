@@ -15,6 +15,7 @@ pub fn of(chat: &Value) -> String {
 fn builtin(agent: &str) -> Value {
     match agent {
         "codex" => json!({
+            "transport": "sdk",
             "transcripts": "codex",
             "sessions_dir": "~/.codex/sessions",
             "transcripts_root": "~/.codex/sessions",
@@ -159,7 +160,7 @@ pub fn transcript_path(chat: &Value) -> Option<PathBuf> {
                 .replace("{dir_slug}", &util::slug(&util::realpath(dir))).replace("{dir}", dir);
             (!template.is_empty()).then(|| expand(&filled))
         }
-        _ => Some(util::transcript_path(s("dir")?, s("id")?)),
+        _ => Some(util::transcript_path(s("dir")?, s("session_id").or(s("id"))?)),
     }
 }
 
@@ -181,6 +182,50 @@ pub fn launched_transport(chat: &Value) -> String {
 pub fn session_key(chat: &Value) -> Option<String> {
     let s = |k: &str| chat.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
     s("session_id").or_else(|| s("id"))
+}
+
+pub fn effort_levels(agent: &str, model: Option<&str>) -> Vec<String> {
+    let configured = get(agent, "effort_levels");
+    let cached = if configured.is_none() && format(agent) == "codex" {
+        let value = model_catalog(agent);
+        value["models"].as_array().and_then(|ms| ms.iter().find(|m| m["slug"].as_str() == model))
+            .and_then(|m| m["supported_reasoning_levels"].as_array())
+            .map(|ls| Value::Array(ls.iter().filter_map(|l| l.get("effort").cloned()).collect()))
+    } else { None };
+    configured.or(cached).unwrap_or_else(|| {
+        if format(agent) == "codex" { json!(["low", "medium", "high", "xhigh"]) }
+        else { json!(["low", "medium", "high", "xhigh", "max"]) }
+    }).as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_string)).collect()
+}
+
+pub fn model_catalog(agent: &str) -> Arc<Value> {
+    type Catalogs = std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, Arc<Value>)>;
+    static CATALOGS: std::sync::OnceLock<std::sync::Mutex<Catalogs>> = std::sync::OnceLock::new();
+    let path = expand(&text(agent, "models_cache", "~/.codex/models_cache.json"));
+    let modified = std::fs::metadata(&path).ok().and_then(|metadata| metadata.modified().ok());
+    let mut cache = CATALOGS.get_or_init(Default::default).lock().unwrap();
+    let entry = cache.entry(path.clone()).or_insert_with(|| (None, Arc::new(Value::Null)));
+    if entry.0 != modified || entry.1.is_null() {
+        entry.1 = Arc::new(std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null));
+        entry.0 = modified;
+    }
+    entry.1.clone()
+}
+
+pub fn context_window(agent: &str, model: Option<&str>) -> usize {
+    model_catalog(agent)["models"].as_array().and_then(|models| models.iter().find(|entry| entry["slug"].as_str() == model))
+        .and_then(|entry| entry["context_window"].as_u64()).unwrap_or(128000) as usize
+}
+
+pub fn capabilities(agent: &str, transport: &str) -> Value {
+    static DEFINITIONS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let definitions = DEFINITIONS.get_or_init(|| serde_json::from_str(include_str!("../../../bin/provider-capabilities.json")).expect("provider capabilities"));
+    let mut value = definitions.get(format(agent)).cloned().unwrap_or_else(|| json!({"structured": false}));
+    if transport != "sdk" {
+        value["structured"] = json!(false);
+        value["steering"] = json!(false);
+    }
+    value
 }
 
 #[cfg(test)]

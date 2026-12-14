@@ -309,10 +309,8 @@ impl Workspace {
             memo.hash(&path_value(ctx, p)).hash(&mut s);
         }
         drop(memo);
-        // Built-ins draw from the workspace. The costly ones (a transcript) name what they read, so most
-        // updates of the workspace leave them be; the rest take any update of it as news.
         if deps.builtins.iter().any(|(k, _)| !matches!(k.as_str(), "transcript" | "attachments" | "waiting")) {
-            self.updates.hash(&mut s);
+            self.ctx_rev.hash(&mut s);
         }
         for (kind, props) in &deps.builtins {
             let props = self.exprs.resolve(props, ctx);
@@ -336,6 +334,7 @@ impl Workspace {
                     self.queued.get(id).hash(&mut s);
                     self.quotes.get(id).hash(&mut s);
                     self.picks.get(id).hash(&mut s);
+                    self.lists.get(id).map(|l| l.state.is_following_tail()).hash(&mut s);
                     self.select_tip.as_ref().filter(|t| &t.chat == id).map(|t| format!("{:?}", t.at)).hash(&mut s);
                     // What the transcript's own view reads besides: opened steps, loading older lines, a
                     // dropped transcript's last reply, subagent chats, the selection (chip, follow), images.
@@ -441,7 +440,11 @@ impl Workspace {
             Some((e, old)) if old == fp && !self.refresh_now => (e, false),
             Some((e, _)) => {
                 let (n, c, p, mo) = (node, ctx.clone(), path.to_string(), self.motion_off);
-                e.update(cx, |r, _| (r.node, r.ctx, r.path, r.motion_off) = (n, c, p, mo));
+                e.update(cx, |r, cx| {
+                    (r.node, r.ctx, r.path, r.motion_off) = (n, c, p, mo);
+                    // Drawn again through the same cached view below, not a bare one.
+                    cx.notify();
+                });
                 (e, true)
             }
             None => {
@@ -456,9 +459,21 @@ impl Workspace {
         // Along its parent's axis a region's size is its content's; across it the parent stretches it.
         let (axis, along) = if self.in_row { ("width", 2) } else { ("height", 3) };
         let sized_by_content = !outer.contains_key(axis) && !outer.contains_key("grow") && !outer.contains_key("basis");
-        let inside = if fresh {
+        if fresh {
             self.perf.borrow_mut().regions_fresh.push(id.to_string());
-            view.into_any_element()
+        }
+        // A region that fills its box is always drawn through the cached view (its entity was notified when
+        // fresh): switching between a bare view and a cached one moved its element ids, so the rows inside
+        // (a transcript's text layout) started over and drew at the wrong heights for a frame after a click.
+        let inside = if fresh && sized_by_content {
+            // Still through the cached view, sized by its content along the parent's axis.
+            let mut auto = StyleRefinement::default();
+            if self.in_row {
+                auto.size.height = Some(relative(1.).into());
+            } else {
+                auto.size.width = Some(relative(1.).into());
+            }
+            view.cached(auto).into_any_element()
         } else {
             // Reused, it's laid out from the box alone: one sized by its content keeps the height it had.
             if let Some((w, h)) = measured.filter(|_| sized_by_content) {
@@ -515,6 +530,20 @@ impl Workspace {
         match self.region_views.get(owner).and_then(WeakEntity::upgrade) {
             Some(r) => r.update(cx, |_, cx| cx.notify()),
             None => cx.notify(),
+        }
+    }
+
+    pub(crate) fn notify_transcript(&mut self, chat: &str, cx: &mut Context<Self>) {
+        match self.transcript_regions.get(chat).filter(|regions| !regions.is_empty()) {
+            Some(regions) => {
+                for owner in regions {
+                    self.notify_owner(owner, cx);
+                }
+            }
+            None => {
+                self.ctx_rev += 1;
+                cx.notify();
+            }
         }
     }
 }

@@ -1309,12 +1309,20 @@
     "style": { "duration": 120 }
   },
 
+  "sounds": { "enabled": false },
+
   // Models offered by the message box's model menu (id: what /model takes; match: a lowercase substring
   // of the chat's reported model id that identifies it).
   "composer_models": [
-    { "name": "Opus 5.5", "id": "claude-opus-5-5", "match": "opus-5-5", "about": "Default · complex work and everyday tasks" },    { "name": "Fable 5.1", "id": "claude-fable-5-1", "match": "fable", "about": "For your toughest challenges (slower, costs more)" },
+    { "name": "Opus 5.5", "id": "claude-opus-5-5", "match": "opus-5-5", "about": "Default · complex work and everyday tasks" },
+    { "name": "Fable 5.1", "id": "claude-fable-5-1", "match": "fable", "about": "For your toughest challenges (slower, costs more)" },
     { "name": "Sonnet 5", "id": "claude-sonnet-5", "match": "sonnet", "about": "Efficient for routine tasks" },
-    { "name": "Haiku 4.5", "id": "claude-haiku-4-5-20251001", "match": "haiku", "about": "Fastest for quick answers" }
+    { "name": "Haiku 4.5", "id": "claude-haiku-4-5-20251001", "match": "haiku", "about": "Fastest for quick answers" },
+    { "name": "GPT-6.3 Astra", "id": "gpt-6.3-astra", "agent": "codex", "match": "gpt-6.3-astra", "about": "OpenAI · complex coding and research" },
+    { "name": "GPT-6.2 Sol", "id": "gpt-6.2-sol", "agent": "codex", "match": "gpt-6.2-sol", "about": "OpenAI · everyday coding and work" },
+    { "name": "GPT-6.2 Astra", "id": "gpt-6.2-astra", "agent": "codex", "match": "gpt-6.2-astra", "about": "OpenAI · earlier Astra" },
+    { "name": "GPT-6.1 Sol", "id": "gpt-6.1-sol", "agent": "codex", "match": "gpt-6.1-sol", "about": "OpenAI · earlier Sol" },
+    { "name": "GPT-6.1 Terra", "id": "gpt-6.1-terra", "agent": "codex", "match": "gpt-6.1-terra", "about": "OpenAI · visual understanding and computer use" }
   ],
 
   // The mode menu's entries (id: what the chat's footer and chat.mode use; Shift+Tab cycles them).
@@ -1963,89 +1971,17 @@
                 "children": [{ "type": "icon", "props": { "name": "plus", "size": 16, "color": "@text_muted" } }]
               },
               {
-                "id": "composer-model-wrap",
-                "type": "box",
-                "style": { "position": "relative" },
-                "children": [
-                  {
-                    "id": "composer-model-pick",
-                    "type": "row",
-                    "tooltip": "Model for this chat (switches with /model)",
-                    "style": { "height": 26, "padding": [0, 10], "gap": 5, "align": "center", "radius": 13, "background": "{{ if .state.model_menu_open then \"@pill_hover\" else \"@pill\" end }}", "font_size": 12.5, "cursor": "pointer", "hover": { "background": "@pill_hover" } },
-                    "on": { "click": { "do": "state.toggle", "key": "model_menu_open", "default": false } },
-                    "children": [
-                      { "type": "text", "props": { "text": "{{ (.state[\"model_pick:\" + .selected.chat.id] // .selected.chat.model_used // .selected.chat.model // \"\") as $cur | ([.settings.composer_models[] | select(.match as $k | ($cur | ascii_downcase | contains($k)))] | .[0].name) // (if $cur == \"\" then \"Default model\" else $cur end) }}" }, "style": { "color": "@text" } },
-                      { "if": "(.data.effort // \"\") != \"\"", "type": "text", "props": { "text": "{{ (.data.effort // \"high\") as $e | if $e == \"xhigh\" then \"Max\" else ($e | (.[0:1] | ascii_upcase) + .[1:]) end }}" }, "style": { "color": "@text_muted" } },
-                      { "type": "icon", "props": { "name": "chevron-down", "size": 11, "color": "@text_faint" } }
-                    ]
-                  },
-                  {
-                    "if": ".state.model_menu_open and (.app.dragging | not)",
-                    "type": "box",
-                    "layer": "top",
-                    "style": { "position": "absolute", "left": -4000, "top": -4000, "width": 9000, "height": 9000 },
-                    "on": { "click": { "do": "state.set", "key": "model_menu_open", "value": false } }
-                  },
-                  {
-                    "if": ".state.model_menu_open",
-                    "id": "model-panel",
-                    "type": "column",
-                    "layer": "top",
-                    "style": { "position": "absolute", "bottom": 34, "left": -40, "width": 420, "padding": [10, 8, 8, 8], "gap": 2, "radius": 12, "border": 1, "border_color": "@line", "background": "@card", "shadow": "lg", "font_size": 13 },
-                    "animate": { "from": { "opacity": 0, "y": 4 }, "duration": 120 },
-                    "children": [
-                      { "type": "text", "props": { "text": "Select a model" }, "style": { "padding": [0, 10, 6, 10], "color": "@text_muted", "font_size": 13.5 } },
-                      {
-                        "for": ".settings.composer_models", "as": "m", "key": ".m.id", "id": "model-option",
-                        "type": "row",
-                        "style": { "padding": [8, 10], "gap": 12, "align": "center", "radius": 8, "cursor": "pointer", "hover": { "background": "@accent_deep" } },
-                        // /model switches at once; Claude then asks whether to keep it as the default, which the
-                        // Enter a moment later accepts. The pill shows the pick right away (state model_pick:CHAT)
-                        // instead of waiting for the next reply to report its model.
-                        "on": { "click": [
-                          { "do": "state.set", "key": "model_menu_open", "value": false },
-                          { "do": "state.set", "key": "model_pick:{{ .selected.chat.id }}", "value": "{{ .m.id }}" },
-                          { "do": "chat.send", "chat": "{{ .selected.chat.id }}", "text": "/model {{ .m.id }}" },
-                          { "do": "after", "ms": 1800, "then": { "do": "chat.keys", "chat": "{{ .selected.chat.id }}", "keys": ["Enter"] } }
-                        ] },
-                        "children": [
-                          {
-                            "type": "column",
-                            "style": { "grow": 1, "min_width": 0, "gap": 2 },
-                            "children": [
-                              { "type": "text", "props": { "text": "{{ .m.name }}" }, "style": { "font_size": 14, "color": "@text" } },
-                              { "type": "text", "props": { "text": "{{ .m.about }}" }, "style": { "font_size": 12.5, "color": "@text_muted" } }
-                            ]
-                          },
-                          { "if": "(.state[\"model_pick:\" + .selected.chat.id] // .selected.chat.model_used // .selected.chat.model // \"\") as $cur | .m.match as $k | ($cur | ascii_downcase | contains($k))", "type": "icon", "props": { "name": "check", "size": 16, "color": "@text" } }
-                        ]
-                      },
-                      { "type": "divider", "style": { "margin": [6, 0] } },
-                      {
-                        "type": "row",
-                        "style": { "padding": [6, 10], "gap": 8, "align": "center" },
-                        "tooltip": "How hard Claude thinks: Low, Medium, High, Max. Saved as effortLevel in ~/.claude/settings.json; applies from the next turn.",
-                        "children": [
-                          { "type": "text", "props": { "text": "Effort" }, "style": { "font_size": 14, "color": "@text" } },
-                          { "type": "text", "props": { "text": "({{ (.data.effort // \"high\") as $e | if $e == \"xhigh\" then \"Max\" else ($e | (.[0:1] | ascii_upcase) + .[1:]) end }})" }, "style": { "font_size": 13, "color": "@text_muted" } },
-                          { "type": "spacer" },
-                          { "id": "model-effort-slider", "type": "EffortSlider" }
-                        ]
-                      },
-                      {
-                        "type": "row",
-                        "style": { "padding": [6, 10], "gap": 8, "align": "center" },
-                        "tooltip": "Ultracode: messages sent with the send button start with “ultrathink” for the deepest reasoning.",
-                        "children": [
-                          { "type": "text", "props": { "text": "Ultracode" }, "style": { "font_size": 14, "color": "@text" } },
-                          { "type": "spacer" },
-                          { "type": "switch", "props": { "state": "ultra", "track": { "background": "#3a3a3d" }, "track_on": { "background": "@accent" }, "thumb": { "background": "#e8e8ea" } } }
-                        ]
-                      }
-                    ]
-                  }
-                ]
-              },
+  "id": "composer-agent-model",
+  "type": "AgentModelPicker",
+  "props": {
+    "chat": "{{ .selected.chat.id }}",
+    "agent": "{{ .selected.chat.agent }}",
+    "model": "{{ .selected.chat.model // .selected.chat.model_used }}",
+    "effort": "{{ .selected.chat.effort }}",
+    "up": true,
+    "levels": "{{ .props.c.effort_levels // .selected.chat.effort_levels }}"
+  }
+},
               { "type": "spacer" },
               {
                 "id": "composer-mode",
@@ -2090,7 +2026,7 @@
                         ]
                       },
                       {
-                        "for": ".settings.composer_modes", "as": "m", "key": ".m.id", "id": "mode-option",
+                        "for": ".selected.chat.capabilities.permission_modes as $supported | .settings.composer_modes | map(. as $mode | select($supported == null or ($supported | has($mode.id))))", "as": "m", "key": ".m.id", "id": "mode-option",
                         "type": "row",
                         "style": { "padding": [8, 10], "gap": 12, "align": "center", "radius": 8, "cursor": "pointer",
                                    "background": "{{ if (.data.chat_mode[.selected.chat.id] // \"auto\") == .m.id then \"@accent_deep\" else \"transparent\" end }}",
@@ -2112,16 +2048,13 @@
                       { "type": "divider", "style": { "margin": [6, 0] } },
                       {
                         "id": "mode-effort",
-                        "type": "row",
-                        "style": { "padding": [6, 10], "gap": 12, "align": "center" },
-                        "tooltip": "How hard Claude thinks: Low, Medium, High, Max. Saved as effortLevel in ~/.claude/settings.json; applies from the next turn.",
-                        "children": [
-                          { "type": "icon", "props": { "name": "dumbbell", "size": 18, "color": "@text" }, "style": { "width": 22, "shrink": 0 } },
-                          { "type": "text", "props": { "text": "Effort" }, "style": { "font_size": 14, "color": "@text" } },
-                          { "type": "text", "props": { "text": "({{ (.data.effort // \"high\") as $e | if $e == \"xhigh\" then \"Max\" else ($e | (.[0:1] | ascii_upcase) + .[1:]) end }})" }, "style": { "font_size": 13, "color": "@text_muted" } },
-                          { "type": "spacer" },
-                          { "id": "effort-slider", "type": "EffortSlider" }
-                        ]
+                        "type": "AgentEffortPicker",
+                        "props": {
+                          "chat": "{{ .selected.chat.id }}",
+                          "agent": "{{ .selected.chat.agent }}",
+                          "effort": "{{ .selected.chat.effort }}",
+                          "levels": "{{ .selected.chat.effort_levels }}"
+                        }
                       },
                       {
                         "id": "mode-ultra",

@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import abxcfg  # noqa: E402
+import agent_runtime
 
 HOME = Path.home()
 HOST = abxcfg.host_id()
@@ -100,6 +101,7 @@ AGENTS = {
                  "--settings", CLAUDE_SETTINGS, ["--model", "{model}"]],
     },
     "codex": {
+        "transport": "sdk",
         "bin": "codex", "session": "discovered", "sessions_dir": "~/.codex/sessions",
         "transcripts_root": "~/.codex/sessions", "backup_dir": "codex-sessions",
         "hooks_file": "~/.codex/hooks.json", "hooks_home_env": "CODEX_HOME", "provider": "openai",
@@ -126,9 +128,26 @@ def agent_def(chat):
     return agents().get(chat.get("agent") or "claude", {})
 
 
+def effort_of(chat):
+    """The chat's reasoning effort: its own pick, else `default_effort` (medium), so a chat never runs on
+    whatever level the CLI's own config happens to hold and the app can always name the level."""
+    return chat.get("effort") or agent_def(chat).get("default_effort") or option("default_effort", "medium")
+
+
+def with_effort(argv, chat):
+    effort = effort_of(chat)
+    if not effort:
+        return argv
+    if (agent_def(chat).get("provider") or "anthropic") == "openai":
+        return argv + ["-c", "model_reasoning_effort=" + json.dumps(effort)]
+    if "--effort" not in argv:
+        return argv + ["--effort", effort]
+    return argv
+
+
 def session_of(chat):
     """The agent's own id for the chat's conversation (Claude: the chat id), None until Codex has one."""
-    return chat["id"] if agent_def(chat).get("session") == "assigned" else chat.get("session_id")
+    return (chat.get("session_id") or chat["id"]) if agent_def(chat).get("session") == "assigned" else chat.get("session_id")
 
 
 for key, value in zip(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"), abxcfg.git_author()):
@@ -605,10 +624,13 @@ def launch(chat, resume, restore_from=None, wait_rc=True, fork_from=None):
         chat.pop("session_id", None)
         chat.pop("transcript", None)
         chat["launched_at"] = time.time()
-    cmd = fill(template, {"bin": agent_bin(agent.get("bin") or chat.get("agent") or "claude"), "id": chat["id"],
+    cmd = fill(template, {"bin": agent_bin(agent.get("bin") or chat.get("agent") or "claude"), "id": session if agent.get("session") == "assigned" else chat["id"],
                           "session": session, "from": fork_from, "name": chat["name"], "model": chat.get("model"),
                           "prompt": None if resume else chat.get("prompt"), "dir": str(directory),
                           "realdir": os.path.realpath(str(directory))})
+    cmd = with_effort(cmd, chat)
+    if agent.get("transcripts", "claude") == "claude":
+        cmd = agent_runtime.attach_claude(cmd, chat["id"], str(directory), chat.get("agent") or "claude")
     cmd = [str(Path(__file__).parent / "agent-env")] + cmd
     run(["tmux", "new-session", "-d", "-s", name, "-x", str(option("chat_tmux_cols", 220)), "-y", str(option("chat_tmux_rows", 60)), "-c", str(directory),
          shlex.join(cmd)])
@@ -650,7 +672,7 @@ def transcript(chat):
     if not chat.get("dir"):
         return None
     # Claude Code files a session under its resolved cwd: a symlinked dir's (~/dev/redo's) target.
-    paths = [PROJECTS / project_slug(d) / f"{chat['id']}.jsonl" for d in dict.fromkeys([os.path.realpath(chat["dir"]), chat["dir"]])]
+    paths = [PROJECTS / project_slug(d) / f"{session_of(chat)}.jsonl" for d in dict.fromkeys([os.path.realpath(chat["dir"]), chat["dir"]])]
     return next((p for p in paths if p.exists()), paths[0])
 
 
@@ -736,7 +758,7 @@ def cmd__session(args):
         record_session(args.chat, option("session_wait_secs", 180))
 
 
-def agent_transcript_paths(chat):
+def native_transcript_paths(chat):
     """Every file holding the chat's conversation, for any agent: Claude Code's session file and its
     subagents' folder; or Codex's rollout, the rollouts it was forked from (a fork's rollout holds only
     what came after), and its subagents' rollouts (sessions of their own)."""
@@ -760,6 +782,16 @@ def agent_transcript_paths(chat):
         if spawn.get("parent_thread_id") == session_of(chat):
             out.append(p)
     return out
+
+
+def agent_transcript_paths(chat):
+    paths = native_transcript_paths(chat)
+    for key in ("history", "pending_context"):
+        if chat.get(key):
+            path = Path(chat[key]).expanduser()
+            if path.exists() and path not in paths:
+                paths.append(path)
+    return paths
 
 
 def slug(text):
@@ -806,11 +838,16 @@ def cmd_new(args):
     }
     if chat["agent"] not in agents():
         sys.exit(f"unknown agent {chat['agent']!r} (known: {', '.join(agents())})")
-    launch(chat, resume=False, wait_rc=False)
+    if args.defer_start:
+        chat["status"] = "stopped"
+        chat["transport"] = agent_def(chat).get("transport") or "tui"
+    else:
+        launch(chat, resume=False, wait_rc=False)
     if chat.get("transport") != "sdk":
         chat.pop("prompt", None)
     save(chat, f"chat new: {args.name}")
-    after_launch(chat)
+    if not args.defer_start:
+        after_launch(chat)
     print(f"{chat_id}  {args.name}  {chat['dir']}")
 
 
@@ -827,12 +864,22 @@ def cmd__sdk_launch(args):
     if chat.get("forked_from") and not (t and t.exists()):
         src = load(chat["forked_from"])
         fork_from = session_of(src) if src else None
-    template = agent["sdk_fork"] if fork_from else agent["sdk_resume"] if t and t.exists() else agent["sdk_new"]
     mode = chat.get("mode") or agent.get("permission_mode") or option("permission_mode")
-    cmd = fill(template, {"bin": agent_bin(agent.get("bin") or chat.get("agent") or "claude"), "id": chat["id"],
-                          "session": session, "from": fork_from, "name": chat["name"], "model": chat.get("model"),
-                          "mode": mode, "effort": chat.get("effort"), "dir": str(directory),
-                          "realdir": os.path.realpath(str(directory))})
+    if agent.get("transcripts") == "codex":
+        cmd = [sys.executable, str(Path(__file__).parent / "codex-sdk"), "--chat", chat["id"],
+               "--codex", agent_bin(agent.get("bin") or "codex"), "--mode", mode or "default",
+               "--effort", effort_of(chat)]
+        for key, value in [("model", chat.get("model")), ("fork", fork_from), ("session", None if fork_from else session)]:
+            if value:
+                cmd += ["--" + key, value]
+    else:
+        template = agent["sdk_fork"] if fork_from else agent["sdk_resume"] if t and t.exists() else agent["sdk_new"]
+        cmd = fill(template, {"bin": agent_bin(agent.get("bin") or chat.get("agent") or "claude"), "id": session if agent.get("session") == "assigned" else chat["id"],
+                              "session": session, "from": fork_from, "name": chat["name"], "model": chat.get("model"),
+                              "mode": mode, "effort": effort_of(chat), "dir": str(directory),
+                              "realdir": os.path.realpath(str(directory))})
+        cmd = with_effort(cmd, chat)
+        cmd = agent_runtime.attach_claude(cmd, chat["id"], str(directory), chat.get("agent") or "claude")
     cmd = [str(Path(__file__).parent / "agent-env")] + cmd
     prompt = chat.pop("prompt", None)
     chat["dir"] = str(directory)
@@ -840,7 +887,7 @@ def cmd__sdk_launch(args):
     chat["launched_at"] = time.time()
     save(chat, f"chat launch: {chat['name']}")
     print(json.dumps({"id": chat["id"], "argv": cmd, "cwd": str(directory), "env": {}, "prompt": prompt,
-                      "model": chat.get("model"), "mode": mode, "effort": chat.get("effort"), "resume": bool(t and t.exists())}))
+                      "model": chat.get("model"), "mode": mode, "effort": effort_of(chat), "resume": bool(t and t.exists())}))
 
 
 def cmd__set(args):
@@ -2046,6 +2093,7 @@ def main():
     n.add_argument("--model")
     n.add_argument("--agent", help="agent CLI: claude (default: option default_agent), codex, or one in `agents`")
     n.add_argument("--prompt", help="first message")
+    n.add_argument("--defer-start", action="store_true", help=argparse.SUPPRESS)
     n.set_defaults(fn=cmd_new)
 
     fk = sub.add_parser("fork", help="start a new chat from a copy of this one's conversation")

@@ -305,11 +305,16 @@ impl Workspace {
         let mirror = path == default;
         cx.spawn_in(window, async move |this, cx| {
             let target = path.clone();
-            let ok = cx
-                .background_spawn(async move { std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-o", &format!("-l{id}")]).arg(target).status() })
-                .await
-                .is_ok_and(|s| s.success());
+            // In-process, from the window server: no Screen Recording permission involved (macos::capture_window).
+            #[cfg(target_os = "macos")]
+            let result = cx.background_spawn(async move { crate::macos::capture_window(id, &target) }).await;
+            #[cfg(not(target_os = "macos"))]
+            let result: Result<(), String> = Err(format!("no window capture on this platform ({id}, {})", target.display()));
+            let ok = result.is_ok();
             this.update_in(cx, |ws, window, cx| {
+                if let Err(e) = &result {
+                    ws.toast(format!("Snapshot failed: {e}"), window, cx);
+                }
                 if mirror {
                     ws.mirror_app_files(&["snapshot.png"]);
                 }

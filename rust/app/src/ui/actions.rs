@@ -12,6 +12,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("state.toggle", "{key, default?}: flip a boolean state value (default: its value when unset)"),
     ("state.cycle", "{key, values: [..]}: move a state value to the next item in values"),
     ("select", "{worktree?: path, chat?: id, offset?: n}: select a worktree and/or one of its chats; offset moves n worktrees down the sidebar (negative: up), in `sidebar.select_order`"),
+    ("chat.configure", "{chat?, agent?, model?, effort?}: select the model, provider and reasoning effort for the next message, keeping this conversation and tile"),
     ("chat.new", "{dir?, repo?, name?, kind?, branch?, base?, prompt?, agent?, model?, select?}: start a chat at once; no dir = a fresh worktree in repo; agent: a key of `daemon.agents` (default `daemon.default_agent`); model: the agent's model; select (default `chat.select_new`): show it once it starts"),
     ("chat.show", "{chat}: select the worktree holding a chat with it as the active tab (the designer: open its panel); the default `notification.click`"),
     ("chat.send", "{chat, text}: send a message"),
@@ -91,6 +92,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("diff.refresh", "reload the selected worktree's diff now"),
     ("designer.send", "{text}: ask the designer (a local agent that edits these settings live) for a change"),
     ("designer.reset", "end the designer conversation and start fresh"),
+    ("designer.model", "{model}: the model the designer runs (`.designer.model`; empty: Claude's default); the conversation carries on with it from the next message"),
     ("designer.history", "reread the designer's past conversations into `.designer.sessions` (newest first: id, title (the latest message), first, messages, age_text, current)"),
     ("designer.open", "{id}: show and continue an earlier designer conversation (one from `.designer.sessions`)"),
     ("settings.undo", "put the settings file back as it was before the last designer request (repeatable)"),
@@ -167,6 +169,7 @@ impl Workspace {
                 w.branch = Some(branch.clone());
             }
         }
+        self.ctx_rev += 1;
         cx.notify();
         cx.spawn(async move |this, cx| {
             if let Err(e) = remote.call(call).await {
@@ -186,6 +189,7 @@ impl Workspace {
     fn new_worktree(&mut self, repo: String, host: String, branch: String, base: Option<String>, name: Option<String>, select: bool, then: Option<Value>, cx: &mut Context<Self>) {
         let remote = self.remote_for_host(&host);
         self.status = self.tr("making_worktree", "Making a worktree for {branch}…", &[("branch", &branch)]);
+        self.ctx_rev += 1;
         cx.notify();
         let branch = branch.trim().to_string();
         // The plain call when nothing else is asked, so daemons from before WorktreeCreateWith still work.
@@ -213,6 +217,7 @@ impl Workspace {
                         ws.pending_actions.push(json!({"do": "notify", "text": ws.tr("new_worktree_failed", "Couldn't make the worktree: {error}", &[("error", &e.to_string())])}));
                     }
                 }
+                ws.ctx_rev += 1;
                 cx.notify();
             })
             .ok();
@@ -239,13 +244,18 @@ impl Workspace {
 
     fn label_worktree(&mut self, path: String, label: String, cx: &mut Context<Self>) {
         let m = &mut self.model;
+        let mut changed = false;
         for w in m.projects.iter_mut().flat_map(|p| p.items.iter_mut()).chain(m.sections.iter_mut().flat_map(|s| s.items.iter_mut())) {
-            if w.path == path {
+            if w.path == path && w.title != label {
                 w.title = label.clone();
+                changed = true;
             }
         }
         self.call(Call::WorktreeLabel { path, label }, cx);
-        cx.notify();
+        if changed {
+            self.ctx_rev += 1;
+            cx.notify();
+        }
     }
 
     pub(crate) fn run_action(&mut self, action: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -270,6 +280,8 @@ impl Workspace {
     }
 
     fn dispatch(&mut self, name: &str, a: &serde_json::Map<String, Value>, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.ctx_rev;
+        let mut changed = false;
         let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
         let chat = || s("chat").or_else(|| self.current_chat().map(|c| c.id.clone()));
         match name {
@@ -302,17 +314,27 @@ impl Workspace {
                     if !paths.is_empty() {
                         let cur = self.selected.as_ref().and_then(|p| paths.iter().position(|x| x == p)).unwrap_or(0) as i64;
                         let next = (cur + n).rem_euclid(paths.len() as i64) as usize;
-                        self.select(paths[next].clone(), window, cx);
+                        if self.selected.as_ref() != Some(&paths[next]) {
+                            self.select(paths[next].clone(), window, cx);
+                        }
                     }
                 } else if let Some(p) = s("worktree") {
                     if let Some(c) = s("chat") {
-                        self.active_chat.insert(p.clone(), c);
+                        if self.active_chat.get(&p) != Some(&c) {
+                            self.active_chat.insert(p.clone(), c);
+                            changed = true;
+                        }
                     }
-                    self.select(p, window, cx);
+                    if changed || self.selected.as_ref() != Some(&p) {
+                        self.select(p, window, cx);
+                    }
                 } else if let Some(c) = s("chat") {
                     if let Some(p) = self.selected.clone() {
-                        self.active_chat.insert(p, c);
-                        self.sync_selection(window, cx);
+                        if self.active_chat.get(&p) != Some(&c) {
+                            self.active_chat.insert(p, c);
+                            self.sync_selection(window, cx);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -336,10 +358,11 @@ impl Workspace {
                     auto_name: s("name").is_none(),
                 };
                 self.start_chat(call, select, cx);
+                changed = true;
             }
             "chat.send" => {
                 if let (Some(id), Some(text)) = (chat(), s("text")) {
-                    self.call(Call::ChatSend { chat_id: id, text }, cx);
+                    self.call(Call::ChatSend { chat_id: id, text, delivery_id: Some(agent_box_protocol::delivery_id()) }, cx);
                 }
             }
             "chat.keys" => {
@@ -354,6 +377,7 @@ impl Workspace {
                     self.opened.remove(&id);
                     self.active_chat.retain(|_, c| c != &id);
                     self.sync_selection(window, cx);
+                    changed = true;
                 }
             }
             "chat.close" => {
@@ -373,6 +397,7 @@ impl Workspace {
                         self.call(Call::ChatStop { chat_id: id }, cx);
                     }
                     self.sync_selection(window, cx);
+                    changed = true;
                 }
             }
             "chat.open" => {
@@ -411,6 +436,7 @@ impl Workspace {
                         }
                         _ => {}
                     }
+                    changed = reopened;
                 }
             }
             "chat.take_over" => {
@@ -451,7 +477,8 @@ impl Workspace {
             }
             "history.load" => {
                 let hosts = a.get("hosts").and_then(Value::as_array).map(|h| h.iter().filter_map(Value::as_str).map(str::to_string).collect());
-                self.load_history(hosts, a.get("limit").and_then(Value::as_u64).map(|n| n as usize), cx)
+                self.load_history(hosts, a.get("limit").and_then(Value::as_u64).map(|n| n as usize), cx);
+                changed = true;
             }
             "queue.remove" | "queue.edit" | "queue.send_now" => {
                 let index = a.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -464,9 +491,8 @@ impl Workspace {
                             "queue.send_now" => self.send_chat(&id, text, window, cx),
                             _ => {}
                         }
+                        changed = true;
                     }
-                    self.ctx_rev += 1;
-                    cx.notify();
                 }
             }
             "clipboard.copy" => {
@@ -528,31 +554,30 @@ impl Workspace {
                     }
                 }
             }
+            "chat.configure" | "chat.model" | "chat.effort" => {
+                let Some(id) = chat() else { return };
+                let mut request = json!({"subtype": "select_model"});
+                for key in ["agent", "model", "effort"] {
+                    if let Some(value) = a.get(key) { request[key] = value.clone(); }
+                }
+                if name == "chat.effort" {
+                    let Some(level) = s("level") else { return };
+                    request["effort"] = json!(level);
+                }
+                self.call(Call::ChatControl { chat_id: id, request }, cx);
+            }
             // An SDK chat's model, permission mode and effort are set by control request (a TUI chat's go to
             // a script action of the same name, if one is set up).
-            "chat.mode" | "chat.model" | "chat.effort" if chat().is_some_and(|id| self.chat(&id).is_some_and(|c| c.transport == "sdk")) => {
+            "chat.mode" if chat().is_some_and(|id| self.chat(&id).is_some_and(|c| c.transport == "sdk")) => {
                 let Some(id) = chat() else { return };
-                let request = match name {
-                    "chat.mode" => {
-                        let Some(mode) = s("mode").map(|m| crate::workspace::permission_mode(&m)) else { return };
-                        // The mode menu's own data (`.data.chat_mode`) shows the pick at once.
-                        if let Some(Value::Object(m)) = self.script_data.get_mut("chat_mode") {
-                            m.insert(id.clone(), json!(crate::workspace::mode_name(&mode)));
-                        } else {
-                            self.script_data.insert("chat_mode".into(), json!({ id.clone(): crate::workspace::mode_name(&mode) }));
-                        }
-                        self.ctx_rev += 1;
-                        json!({ "subtype": "set_permission_mode", "mode": mode })
-                    }
-                    "chat.model" => {
-                        let Some(model) = s("model") else { return };
-                        json!({ "subtype": "set_model", "model": model })
-                    }
-                    _ => {
-                        let Some(level) = s("level") else { return };
-                        json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": level } })
-                    }
-                };
+                let Some(mode) = s("mode").map(|m| crate::workspace::permission_mode(&m)) else { return };
+                if let Some(Value::Object(m)) = self.script_data.get_mut("chat_mode") {
+                    m.insert(id.clone(), json!(crate::workspace::mode_name(&mode)));
+                } else {
+                    self.script_data.insert("chat_mode".into(), json!({ id.clone(): crate::workspace::mode_name(&mode) }));
+                }
+                self.ctx_rev += 1;
+                let request = json!({"subtype": "set_permission_mode", "mode": mode});
                 self.call(Call::ChatControl { chat_id: id, request }, cx);
             }
             "chat.background" => {
@@ -583,18 +608,22 @@ impl Workspace {
                 }
             }
             "confirm" => {
-                self.confirm = Some(Value::Object(a.clone()));
-                cx.notify();
+                let confirm = Value::Object(a.clone());
+                if self.confirm.as_ref() != Some(&confirm) {
+                    self.confirm = Some(confirm);
+                    changed = true;
+                }
             }
             "confirm.accept" => {
-                if let Some(next) = self.confirm.take().and_then(|c| c.get("then").cloned()) {
-                    self.run_action(&next, window, cx);
+                if let Some(confirm) = self.confirm.take() {
+                    if let Some(next) = confirm.get("then") {
+                        self.run_action(next, window, cx);
+                    }
+                    changed = true;
                 }
-                cx.notify();
             }
             "confirm.cancel" => {
-                self.confirm = None;
-                cx.notify();
+                changed = self.confirm.take().is_some();
             }
             "chat.archive" | "chat.stop" | "chat.start" => {
                 if let Some(id) = chat() {
@@ -639,6 +668,7 @@ impl Workspace {
                         args.extend(["--scope".into(), scope]);
                     }
                     self.run_local_then(args, window, cx, move |ws, _| ws.moves.retain(|m| m.serial != serial));
+                    changed = true;
                 }
             }
             "section.new" => self.new_section(s("name"), s("assign"), s("host"), window, cx),
@@ -878,6 +908,7 @@ impl Workspace {
                         self.pending_moves.retain(|m| m.path != path);
                         self.pending_moves.push(crate::workspace::PendingMove { path: path.clone(), host, section: s("section"), before, host_before: host_before.clone(), at: std::time::Instant::now() });
                         self.call(Call::WorktreeMove { path, section: s("section"), before: host_before }, cx);
+                        changed = true;
                     }
                 }
             }
@@ -889,7 +920,9 @@ impl Workspace {
                     let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize).or_else(|| target.and_then(|b| ids.iter().position(|x| *x == b)).map(|i| i + after as usize)).unwrap_or(ids.len());
                     if let Some(from) = self.model.sections.iter().position(|x| x.id == id) {
                         let sec = self.model.sections.remove(from);
-                        self.model.sections.insert(index.min(self.model.sections.len()), sec);
+                        let to = index.min(self.model.sections.len());
+                        self.model.sections.insert(to, sec);
+                        changed = from != to;
                     }
                     // Its machine only knows its own sections: the index among those, and the mixed order in state.
                     let host = self.section_hosts.get(&id).cloned();
@@ -910,7 +943,9 @@ impl Workspace {
                     let index = a.get("index").and_then(Value::as_u64).map(|i| i as usize).or_else(|| target.and_then(|b| repos.iter().position(|x| *x == b)).map(|i| i + after as usize)).unwrap_or(repos.len());
                     if let Some(from) = self.model.projects.iter().position(|p| p.repo == repo) {
                         let p = self.model.projects.remove(from);
-                        self.model.projects.insert(index.min(self.model.projects.len()), p);
+                        let to = index.min(self.model.projects.len());
+                        self.model.projects.insert(to, p);
+                        changed = from != to;
                     }
                     self.call(Call::ProjectMove { repo, index }, cx);
                 }
@@ -976,10 +1011,12 @@ impl Workspace {
                         })
                         .unwrap_or_default();
                     if name == "steps.expand_all" {
+                        let before = self.expanded_tools.len();
                         self.expanded_tools.extend(keys);
+                        changed = before != self.expanded_tools.len();
                     } else {
                         for k in keys {
-                            self.expanded_tools.remove(&k);
+                            changed |= self.expanded_tools.remove(&k);
                         }
                     }
                 }
@@ -1039,7 +1076,7 @@ impl Workspace {
                     let w = self.chat(&id).and_then(|c| c.waiting_on.clone()).unwrap_or_default();
                     let cancel = matches!(a.get("option"), Some(Value::String(l)) if l.eq_ignore_ascii_case("cancel")) || a.get("option").and_then(Value::as_i64) == Some(-1);
                     if cancel {
-                        self.picks.remove(&id);
+                        changed = self.picks.remove(&id).is_some();
                     }
                     let (options, _) = crate::workspace::waiting_options(&w, &self.settings);
                     let pick = match a.get("option") {
@@ -1076,7 +1113,12 @@ impl Workspace {
                     let row = a.get("row").and_then(Value::as_u64).unwrap_or(0) as usize;
                     let offset = a.get("offset").and_then(Value::as_f64).unwrap_or(0.) as f32;
                     if let Some(l) = self.lists.get(&id) {
+                        let top = l.state.logical_scroll_top();
+                        changed = l.state.is_following_tail() || top.item_ix != row || top.offset_in_item != gpui::px(offset);
                         l.state.scroll_to(gpui::ListOffset { item_ix: row, offset_in_item: gpui::px(offset) });
+                        if changed {
+                            self.notify_transcript(&id, cx);
+                        }
                     }
                 }
             }
@@ -1117,14 +1159,17 @@ impl Workspace {
             }
             "chat.jump_to_latest" => {
                 if let Some(id) = chat() {
-                    self.jump_to_latest(&id);
+                    if self.jump_to_latest(&id) {
+                        self.notify_transcript(&id, cx);
+                        changed = true;
+                    }
                 }
             }
             "completion.move" => {
                 let by = a.get("by").and_then(Value::as_i64).unwrap_or(1);
                 self.move_completion(by, cx);
             }
-            "completion.close" => self.completion = None,
+            "completion.close" => changed = self.completion.take().is_some(),
             "ui.click" => {
                 let (id, label) = (s("id"), s("label").map(|l| l.to_lowercase()));
                 let suffix = if a.get("double").and_then(Value::as_bool) == Some(true) { ":double" } else if a.get("press").and_then(Value::as_bool) == Some(true) { ":press" } else { "" };
@@ -1161,6 +1206,9 @@ impl Workspace {
                     if let Some(c) = self.composers.get(&id).cloned() {
                         let text = s("text").unwrap_or_default();
                         let replace = name == "composer.set";
+                        if replace && c.read(cx).value().as_ref() == text || !replace && text.is_empty() {
+                            return;
+                        }
                         c.update(cx, |st, cx| if replace { st.set_value(text, window, cx) } else { st.insert(text, window, cx) });
                     }
                     self.update_completion(&id, cx);
@@ -1170,9 +1218,11 @@ impl Workspace {
                 self.drop_hint = s("key").map(|key| crate::ui::render::DropHint { key, zone: s("zone").unwrap_or("inside".into()), kind: s("kind").unwrap_or_default(), value: a.get("value").cloned().unwrap_or(Value::Null) });
                 *self.drag_item.borrow_mut() = self.drop_hint.as_ref().map(|h| (h.kind.clone(), h.value.clone())).filter(|(_, v)| !v.is_null());
                 self.drop_preview = true;
+                changed = true;
             }
             "diff.refresh" => {
                 for d in self.diffs.values_mut() {
+                    changed |= !d.stale;
                     d.stale = true;
                     d.fetched = d.fetched.map(|t| t - std::time::Duration::from_secs(10));
                 }
@@ -1183,9 +1233,19 @@ impl Workspace {
                 }
             }
             "designer.reset" => self.designer_reset(cx),
+            "designer.model" => {
+                let model = a.get("model").and_then(Value::as_str).unwrap_or("");
+                if crate::designer::model().as_deref().unwrap_or("") != model {
+                    self.designer.set_model(model);
+                    changed = true;
+                }
+            }
             "designer.history" => {
-                self.designer_sessions = crate::designer::sessions();
-                self.ctx_rev += 1;
+                let sessions = crate::designer::sessions();
+                if self.designer_sessions != sessions {
+                    self.designer_sessions = sessions;
+                    changed = true;
+                }
             }
             "designer.open" => {
                 if let Some(id) = s("id") {
@@ -1210,6 +1270,7 @@ impl Workspace {
             },
             "settings.open" => self.open_settings(window, cx),
             "settings.close" => {
+                changed = self.settings_sheet;
                 self.settings_sheet = false;
             }
             "settings.save" => {
@@ -1234,7 +1295,9 @@ impl Workspace {
                 for e in &failed {
                     self.exprs.note(e.clone());
                 }
-                self.reload_settings(cx);
+                if !writes.is_empty() {
+                    self.reload_settings(cx);
+                }
             }
             "settings.reload" => self.reload_settings(cx),
             "settings.docs" => {
@@ -1469,9 +1532,13 @@ impl Workspace {
             other if crate::ui::drive::dispatch(self, other, a, window, cx) => {}
             other => self.exprs.note(format!("unknown action `{other}`")),
         }
-        self.pending_motion = true;
-        self.ctx_rev += 1;
-        cx.notify();
+        if changed {
+            self.ctx_rev += 1;
+        }
+        if self.ctx_rev != revision {
+            self.pending_motion = true;
+            cx.notify();
+        }
     }
 }
 

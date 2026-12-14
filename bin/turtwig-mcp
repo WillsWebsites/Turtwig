@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Stdio MCP tools backed by Turtwig's existing app and daemon APIs."""
+
+import argparse
+import json
+import re
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+import agent_runtime as runtime
+
+
+def tool(name, description, properties=None, required=()):
+    return {'name': name, 'description': description,
+            'inputSchema': {'type': 'object', 'properties': properties or {},
+                            'required': list(required), 'additionalProperties': False},
+            'annotations': {'readOnlyHint': name not in ('turtwig_settings_set', 'turtwig_ui', 'turtwig_build')}}
+
+
+STRING = {'type': 'string'}
+TOOLS = [
+    tool('turtwig_runtime', 'Read this conversation\'s current workspace, model, effort, role, and transport.'),
+    tool('turtwig_inspect', 'Read fresh Turtwig window/layout state. The app must be visible and drawing.',
+         {'section': {'type': 'string', 'enum': ['window', 'layout', 'inputs', 'clickable', 'transcripts']}}, ['section']),
+    tool('turtwig_history', 'Read a bounded page of THIS conversation. before is the previous page\'s from cursor.',
+         {'before': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200}}),
+    tool('turtwig_problems', 'Read current live settings/script errors and host warnings.'),
+    tool('turtwig_find_actions', 'Find existing Turtwig actions and their argument documentation.', {'query': STRING}, ['query']),
+    tool('turtwig_delivery', 'Inspect a persisted delivery receipt for THIS conversation before deciding whether to resend.', {'delivery_id': STRING}, ['delivery_id']),
+]
+DESIGNER_TOOLS = [
+    tool('turtwig_settings_set', 'Designer only: set one live setting, preserving the rest of the file. Check problems afterward.',
+         {'key': STRING, 'value': {}}, ['key', 'value']),
+    tool('turtwig_ui', 'Designer only: drive an existing Turtwig UI action; use find_actions for its arguments.',
+         {'action': {'type': 'object'}}, ['action']),
+    tool('turtwig_build', 'Designer only: stage, check, activate, or roll back a native app build. Stage is asynchronous; status reports completion. Activate/revert only when user authorization covers deployment. Bundle rollback does not roll back conversations or settings.',
+         {'operation': {'type': 'string', 'enum': ['stage', 'status', 'activate', 'rollback']}}, ['operation']),
+]
+
+
+class Server:
+    def __init__(self, chat_id):
+        self.chat_id = chat_id
+        self.context = runtime.runtime(chat_id)
+        self.designer = self.context['app_mutation']
+        self.tools = TOOLS + (DESIGNER_TOOLS if self.designer else [])
+
+    def app(self, action, read=None):
+        api = runpy.run_path(str(runtime.ROOT / 'bin/abx'))
+        result = api['run'](action, wait=True, read=read, timeout=15)
+        if not result or not result.get('ok'):
+            raise RuntimeError((result or {}).get('error') or 'The running app did not answer; make it visible and retry.')
+        return result
+
+    def call(self, name, arguments):
+        definition = next((entry for entry in self.tools if entry['name'] == name), None)
+        if definition is None:
+            raise ValueError('Tool unavailable for this conversation')
+        schema = definition['inputSchema']
+        if not isinstance(arguments, dict) or set(arguments) - set(schema['properties']):
+            raise ValueError('Unexpected tool arguments')
+        if set(schema['required']) - set(arguments):
+            raise ValueError('Missing required arguments')
+        if name == 'turtwig_runtime':
+            return runtime.runtime(self.chat_id)
+        if name == 'turtwig_problems':
+            path = runtime.settings_dir() / 'problems.txt'
+            return {'problems': path.read_text()[:16000] if path.exists() else '', 'path': str(path)}
+        if name == 'turtwig_history':
+            limit = arguments.get('limit', 60)
+            before = arguments.get('before')
+            if type(limit) is not int or not 1 <= limit <= 200 or (before is not None and (type(before) is not int or before < 0)):
+                raise ValueError('Invalid history cursor or limit')
+            if self.chat_id == 'designer':
+                session = (runtime.settings_dir() / 'designer-session').read_text().strip()
+                slug = ''.join(character if character.isascii() and character.isalnum() else '-' for character in str(runtime.settings_dir()))
+                path = Path.home() / '.claude/projects' / slug / (session + '.jsonl')
+                lines = path.read_text().splitlines()
+                end = min(len(lines), before if before is not None else len(lines))
+                start = max(0, end - limit)
+                value = {'from': start, 'entries': [json.loads(line) for line in lines[start:end]]}
+            else:
+                value = runtime.daemon_call('transcript_read', {'chat_id': self.chat_id, 'from': 0, 'tail': limit, 'before': before})
+            def compact(item):
+                if isinstance(item, str):
+                    return item if len(item) <= 4000 else item[:4000] + '\n[Long text omitted; use the native transcript file for the full result.]'
+                if isinstance(item, list):
+                    return [compact(entry) for entry in item]
+                if isinstance(item, dict):
+                    return {key: ('[Attachment bytes omitted]' if key == 'data' and item.get('type') == 'base64' else compact(entry)) for key, entry in item.items()}
+                return item
+            value = compact(value)
+            while len(value.get('entries', [])) > 1 and len(json.dumps(value)) > 64000:
+                value['entries'].pop(0)
+                value['from'] = value.get('from', 0) + 1
+            return value
+        if name == 'turtwig_delivery':
+            return runtime.daemon_call('chat_delivery', {'chat_id': self.chat_id, 'delivery_id': arguments['delivery_id']})
+        if name == 'turtwig_find_actions':
+            query = str(arguments['query']).casefold()
+            found = []
+            for relative in ['rust/app/src/ui/actions.rs', 'rust/app/src/ui/drive.rs']:
+                source = (runtime.ROOT / relative).read_text()
+                for match in re.finditer(r'\("([^"\n]+)", "((?:\\.|[^"\\])*)"\)', source):
+                    action, description = match.groups()
+                    if query in (action + ' ' + description).casefold():
+                        found.append({'action': action, 'arguments': description})
+            return found[:20]
+        if name == 'turtwig_inspect':
+            section = arguments['section']
+            if section not in ['window', 'layout', 'inputs', 'clickable', 'transcripts']:
+                raise ValueError('Unknown inspection section')
+            self.app({'do': 'inspect.refresh'})
+            snapshot = json.loads((runtime.settings_dir() / 'inspect.json').read_text())
+            if section == 'transcripts':
+                transcripts = snapshot.get('transcripts', {})
+                return transcripts if self.designer else {self.chat_id: transcripts.get(self.chat_id)}
+            if section == 'inputs':
+                inputs = snapshot.get('ui', {}).get('inputs', [])
+                return inputs if self.designer else [entry for entry in inputs if self.chat_id in str(entry.get('id', ''))]
+            return snapshot.get(section, [])
+        if not self.designer:
+            raise PermissionError('App mutation is available only to the in-app designer')
+        if name == 'turtwig_settings_set':
+            if not isinstance(arguments['key'], str) or not arguments['key'] or arguments['key'].startswith('.'):
+                raise ValueError('A dotted setting key is required')
+            return self.app({'do': 'settings.set', **arguments})
+        if name == 'turtwig_ui':
+            action = arguments['action']
+            if not isinstance(action, dict) or not str(action.get('do', '')).startswith(('ui.', 'app.snapshot')):
+                raise ValueError('Only UI inspection/input actions and app.snapshot are accepted here')
+            return self.app(action)
+        if name == 'turtwig_build':
+            operation = arguments['operation']
+            if operation not in ['stage', 'status', 'activate', 'rollback']:
+                raise ValueError('Unknown build operation')
+            result = subprocess.run([sys.executable, str(runtime.ROOT / 'bin/app-update'), operation],
+                                    text=True, capture_output=True, timeout=30)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+            return json.loads(result.stdout)
+        raise ValueError('Unknown tool')
+
+    def handle(self, request):
+        method = request.get('method')
+        if 'id' not in request:
+            return None
+        response = {'jsonrpc': '2.0', 'id': request['id']}
+        if method == 'initialize':
+            response['result'] = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
+                                  'serverInfo': {'name': 'Turtwig', 'version': '0.1.0'}}
+        elif method == 'ping':
+            response['result'] = {}
+        elif method == 'tools/list':
+            response['result'] = {'tools': self.tools}
+        elif method == 'tools/call':
+            try:
+                params = request.get('params', {})
+                value = self.call(params.get('name'), params.get('arguments', {}))
+                response['result'] = {'content': [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}]}
+            except Exception as error:
+                response['result'] = {'isError': True, 'content': [{'type': 'text', 'text': str(error)}]}
+        else:
+            response['error'] = {'code': -32601, 'message': 'Method not found'}
+        return response
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--chat', required=True)
+    server = Server(parser.parse_args().chat)
+    for line in sys.stdin:
+        try:
+            response = server.handle(json.loads(line))
+        except Exception:
+            response = {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Invalid request'}}
+        if response is not None:
+            print(json.dumps(response), flush=True)
+
+
+if __name__ == '__main__':
+    main()

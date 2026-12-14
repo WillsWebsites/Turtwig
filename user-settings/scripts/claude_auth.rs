@@ -18,7 +18,7 @@ fn set(expired: bool, email: Option<String>) {
     ab::data("claude_auth", v);
     if expired && !was {
         ab::run(json!({ "do": "notify.system", "title": "Claude sign-in expired",
-            "text": "Click “Sign in again” in Turtwig, or run: claude auth login", "sound": true,
+            "text": "Click “Sign in again” in Turtwig, or run: claude auth login", "sound": false,
             "on_click": "claude.relogin" }));
     }
 }

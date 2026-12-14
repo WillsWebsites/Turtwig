@@ -68,6 +68,27 @@ class Templates(unittest.TestCase):
         self.assertEqual(chat.session_of({"id": "c1"}), "c1")
         self.assertIsNone(chat.session_of({"id": "c2", "agent": "codex"}))
 
+    def test_provider_session_is_independent_of_the_chat_identity(self):
+        c = {"id": "stable-chat", "agent": "claude", "session_id": "new-session", "dir": "/work"}
+        self.assertEqual(chat.session_of(c), "new-session")
+        self.assertEqual(chat.transcript(c).name, "new-session.jsonl")
+        self.assertEqual(c["id"], "stable-chat")
+
+    def test_effort_reaches_both_provider_launches(self):
+        self.assertEqual(chat.with_effort(["codex", "resume", "s1"], {"agent": "codex", "effort": "xhigh"}),
+                         ["codex", "resume", "s1", "-c", 'model_reasoning_effort="xhigh"'])
+        self.assertEqual(chat.with_effort(["claude", "--resume", "s1"], {"agent": "claude", "effort": "max"}),
+                         ["claude", "--resume", "s1", "--effort", "max"])
+        self.assertEqual(chat.with_effort(["claude", "--effort", "high"], {"agent": "claude", "effort": "high"}),
+                         ["claude", "--effort", "high"])
+
+    def test_unset_effort_launches_on_medium(self):
+        self.assertEqual(chat.effort_of({"agent": "claude"}), "medium")
+        self.assertEqual(chat.with_effort(["claude", "--resume", "s1"], {"agent": "claude"}),
+                         ["claude", "--resume", "s1", "--effort", "medium"])
+        self.assertEqual(chat.with_effort(["codex", "resume", "s1"], {"agent": "codex", "effort": None}),
+                         ["codex", "resume", "s1", "-c", 'model_reasoning_effort="medium"'])
+
 
 class Discovery(unittest.TestCase):
     def setUp(self):

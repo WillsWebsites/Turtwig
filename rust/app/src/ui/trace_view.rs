@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 /** One row of the transcript list: a message, a run of steps, the turns the agent started on its own
 (folded), or the "Thinking"/"Working" line. */
+#[derive(PartialEq, Eq)]
 pub(crate) enum Block {
     One(usize),
     Steps(Vec<usize>),
@@ -35,7 +36,7 @@ pub(crate) fn blocks_of(items: &[Item], working: bool) -> Vec<Block> {
             };
             let first = at(&b).unwrap_or(0);
             // A compaction starts the session over, so it ends a fold like something you sent.
-            let yours = |i: &Item| matches!(i, Item::User { .. } | Item::Image { .. }) || matches!(i, Item::Tool { name, .. } if name == "Compaction");
+            let yours = |i: &Item| matches!(i, Item::User { .. } | Item::Image { .. } | Item::ModelSwitch { .. }) || matches!(i, Item::Tool { name, .. } if name == "Compaction");
             let reply = matches!(&items[first], Item::Assistant { text } if !crate::transcript::is_quiet(text))
                 && match items.get(first + 1) {
                     None => !working,
@@ -293,7 +294,16 @@ impl Workspace {
     /** `chat.render.KIND` (a component name or node) drawing one transcript part, if set. */
     fn chat_part(&mut self, kind: &str, props: Value, path: &str, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let spec = self.settings.chat.get("render").and_then(|r| r.get(kind)).cloned();
-        self.render_part(spec.as_ref(), props, path, window, cx)
+        // `path` carries the part's own key in brackets ("chat[<chat>:<index>]"), so a node with an `id`
+        // inside is one node per message ("rich-reply[<chat>:<index>]"), not one shared by every message:
+        // sharing one made every reply use the same markdown state (re-parsed for each reply, every frame)
+        // and the same glide entry, so each reply's text jumped to the last drawn reply's place for a frame
+        // whenever an action ran (any click in a tile).
+        // Transcript parts never glide: the list places its rows, and they move by scrolling.
+        self.motion_off += 1;
+        let el = self.render_part(spec.as_ref(), props, path, window, cx);
+        self.motion_off -= 1;
+        el
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -304,7 +314,7 @@ impl Workspace {
                 let (uploads, rest) = crate::workspace::split_uploads(text);
                 let props = serde_json::json!({"kind": "user", "text": rest, "raw": text, "index": i, "chat": chat_id, "key": key,
                     "uploads": uploads.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>()});
-                if let Some(el) = self.chat_part("user", props, &format!("chat:{key}"), window, cx) {
+                if let Some(el) = self.chat_part("user", props, &format!("chat[{key}]"), window, cx) {
                     return Some(self.with_message_actions(chat_id, i, &key, text, true, el, theme));
                 }
                 let image_style = st("image");
@@ -360,15 +370,21 @@ impl Workspace {
                     self.clickables.push((format!("{key}:code{n}"), "Copy code".into(), serde_json::json!({"do": "clipboard.copy", "text": code})));
                 }
                 let props = serde_json::json!({"kind": "assistant", "text": text, "index": i, "chat": chat_id, "key": key});
-                let body = match self.chat_part("assistant", props, &format!("chat:{key}"), window, cx) {
+                let body = match self.chat_part("assistant", props, &format!("chat[{key}]"), window, cx) {
                     Some(el) => el,
                     None => style::apply(div(), &st("assistant"), theme).child(self.markdown(&key, text, theme)).into_any_element(),
                 };
                 Some(self.with_message_actions(chat_id, i, &key, text, false, body, theme))
             }
+            Item::ModelSwitch { text } => {
+                let mut look = st("notice");
+                look.insert("color".into(), serde_json::json!("@text_faint"));
+                look.insert("font_size".into(), serde_json::json!(11.5));
+                Some(style::apply(div(), &look, theme).child(text.clone()).into_any_element())
+            }
             Item::Notice { text } => {
                 let props = serde_json::json!({"kind": "notice", "text": text, "index": i, "chat": chat_id, "key": key});
-                self.chat_part("notice", props, &format!("chat:{key}"), window, cx).or_else(|| Some(style::apply(div(), &st("notice"), theme).child(text.clone()).into_any_element()))
+                self.chat_part("notice", props, &format!("chat[{key}]"), window, cx).or_else(|| Some(style::apply(div(), &st("notice"), theme).child(text.clone()).into_any_element()))
             }
             _ => None,
         }
@@ -672,7 +688,7 @@ impl Workspace {
                 };
                 let icon = look.icon("thinking", "brain");
                 let props = serde_json::json!({"kind": "thinking", "id": key, "index": i, "chat": chat_id, "title": title, "icon": icon, "running": running, "open": open, "text": text});
-                if let Some(el) = self.chat_part("step", props, &format!("chat:{key}"), window, cx) {
+                if let Some(el) = self.chat_part("step", props, &format!("chat[{key}]"), window, cx) {
                     return el;
                 }
                 let md = self.settings.chat.get("thinking_markdown").and_then(Value::as_bool) == Some(true);
@@ -695,7 +711,7 @@ impl Workspace {
                 let open = self.expanded_tools.contains(id);
                 let props = serde_json::json!({"kind": "tool", "tool": name, "id": id, "index": i, "chat": chat_id, "title": title, "icon": icon,
                     "running": live, "error": is_error, "open": open, "summary": summary, "input": input, "result": result});
-                if let Some(el) = self.chat_part("step", props, &format!("chat:{id}"), window, cx) {
+                if let Some(el) = self.chat_part("step", props, &format!("chat[{id}]"), window, cx) {
                     return el;
                 }
                 let body = if open { self.step_detail(id, name, input, result.as_deref(), *is_error, st, theme, window, cx) } else { vec![] };
@@ -1137,13 +1153,16 @@ pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &ser
                     "step.collapse" => false,
                     _ => !ws.expanded_tools.contains(&k),
                 };
-                if open {
-                    ws.expanded_tools.insert(k);
+                let changed = if open {
+                    ws.expanded_tools.insert(k)
                 } else {
-                    ws.expanded_tools.remove(&k);
+                    ws.expanded_tools.remove(&k)
+                };
+                if changed {
+                    ws.ctx_rev += 1;
+                    ws.pending_motion = true;
+                    cx.notify();
                 }
-                ws.pending_motion = true;
-                cx.notify();
             }
             true
         }
@@ -1161,7 +1180,10 @@ pub(crate) fn dispatch(ws: &mut crate::workspace::Workspace, name: &str, a: &ser
                     }
                     _ => {}
                 }
-                cx.notify();
+                if !gone.is_empty() {
+                    ws.ctx_rev += 1;
+                    cx.notify();
+                }
             }
             if let Some(c) = chat.as_ref() {
                 for t in gone {
@@ -1202,6 +1224,7 @@ pub(crate) fn inspect(ws: &crate::workspace::Workspace) -> serde_json::Value {
                     Item::Assistant { text } => serde_json::json!({"kind": "assistant", "text": cut(text)}),
                     Item::Thinking { text } => serde_json::json!({"kind": "thinking", "text": cut(text)}),
                     Item::Notice { text } => serde_json::json!({"kind": "notice", "text": cut(text)}),
+                    Item::ModelSwitch { text } => serde_json::json!({"kind": "model_switch", "text": cut(text)}),
                     Item::Image { media_type, .. } => serde_json::json!({"kind": "image", "media_type": media_type}),
                     Item::Wake => serde_json::json!({"kind": "wake"}),
                     Item::Tool { name, summary, result, is_error, .. } => serde_json::json!({

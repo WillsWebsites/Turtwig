@@ -11,6 +11,11 @@ use std::time::Duration;
 
 use crate::{agents, config, db, hosts, model, sdk, term, util};
 
+#[path = "selection.rs"]
+mod selection;
+#[path = "delivery.rs"]
+mod delivery;
+
 struct Watch {
     path: PathBuf,
     offset: u64,
@@ -18,11 +23,13 @@ struct Watch {
     parse: agents::Parser,
     /** A registry chat whose transcript isn't known yet (a new Codex chat): looked up again until it is. */
     resolve: Option<String>,
+    history: Option<PathBuf>,
+    native_from: usize,
 }
 
 impl Watch {
     fn new(path: PathBuf, parse: agents::Parser) -> Self {
-        Watch { path, offset: 0, next_line: 0, parse, resolve: None }
+        Watch { path, offset: 0, next_line: 0, parse, resolve: None, history: None, native_from: 0 }
     }
 }
 
@@ -49,6 +56,7 @@ struct Shared {
     caches: Arc<model::Caches>,
     next_term: AtomicU64,
     sdk: Arc<sdk::Sdk>,
+    selections: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Shared {
@@ -86,6 +94,7 @@ pub fn run() -> anyhow::Result<()> {
         caches: Arc::new(model::Caches::default()),
         next_term: AtomicU64::new(1),
         sdk,
+        selections: Mutex::new(HashMap::new()),
     });
     for e in db::latest_per_session(&conn) {
         shared.apply_event(&e);
@@ -258,6 +267,20 @@ fn post_waiting(db: &rusqlite::Connection, before: Option<&HashMap<String, Strin
 
 /** Complete new lines of watched transcripts, parsed. */
 fn read_lines(w: &mut Watch) -> Vec<Value> {
+    let mut prefix = vec![];
+    if let Some(path) = &w.history {
+        let starts = line_starts(path);
+        let total = starts.len() - 1;
+        if w.next_line < total {
+            prefix = read_range(path, &starts, w.next_line, total, &(Arc::new(parse_entry) as agents::Parser));
+            w.next_line += prefix.len();
+        }
+    }
+    prefix.extend(read_native_lines(w));
+    prefix
+}
+
+fn read_native_lines(w: &mut Watch) -> Vec<Value> {
     let Ok(mut f) = std::fs::File::open(&w.path) else { return vec![] };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     if len <= w.offset {
@@ -336,22 +359,36 @@ fn read_range(path: &PathBuf, starts: &[u64], from: usize, to: usize, parse: &ag
 }
 
 /** The last `n` entries of a transcript and the line they start at; leaves `w` at the end of the file. */
-fn read_tail(w: &mut Watch, n: usize) -> (usize, Vec<Value>) {
-    let starts = line_starts(&w.path);
-    let total = starts.len() - 1;
-    let skip = total.saturating_sub(n);
-    let entries = read_range(&w.path, &starts, skip, total, &w.parse);
-    w.offset = starts[total];
-    w.next_line = total;
-    (skip, entries)
+fn history_len(w: &Watch) -> usize {
+    w.history.as_ref().map(|p| line_starts(p).len() - 1).unwrap_or(0)
 }
 
-/** Entries from line `from` on; leaves `w` at the end of the file. */
+fn watch_range(w: &Watch, from: usize, to: usize) -> Vec<Value> {
+    let prefix = history_len(w);
+    let mut entries = w.history.as_ref().map(|path| {
+        read_range(path, &line_starts(path), from.min(prefix), to.min(prefix), &(Arc::new(parse_entry) as agents::Parser))
+    }).unwrap_or_default();
+    if to > prefix {
+        entries.extend(read_range(&w.path, &line_starts(&w.path),
+            from.saturating_sub(prefix) + w.native_from, to - prefix + w.native_from, &w.parse));
+    }
+    entries
+}
+
+fn watch_total(w: &Watch) -> usize {
+    history_len(w) + (line_starts(&w.path).len() - 1).saturating_sub(w.native_from)
+}
+
+fn read_tail(w: &mut Watch, n: usize) -> (usize, Vec<Value>) {
+    let skip = watch_total(w).saturating_sub(n);
+    (skip, read_from(w, skip))
+}
+
 fn read_from(w: &mut Watch, from: usize) -> Vec<Value> {
+    let total = watch_total(w);
+    let entries = watch_range(w, from, total);
     let starts = line_starts(&w.path);
-    let total = starts.len() - 1;
-    let entries = read_range(&w.path, &starts, from, total, &w.parse);
-    w.offset = starts[total];
+    w.offset = *starts.last().unwrap_or(&0);
     w.next_line = total;
     entries
 }
@@ -362,7 +399,7 @@ screenshots opens in a fraction of the bytes. */
 pub(crate) fn parse_entry(line: &[u8]) -> Value {
     let Ok(mut v) = serde_json::from_slice::<Value>(line) else { return Value::Null };
     match v.get("type").and_then(Value::as_str) {
-        Some("user" | "assistant" | "system") => {}
+        Some("user" | "assistant" | "system" | "turn_context") => {}
         // Background work finishing (its <task-notification>), whether or not the agent has read it yet.
         Some("queue-operation") => {
             let mut text = v.get("content").and_then(Value::as_str).unwrap_or("").to_string();
@@ -497,10 +534,18 @@ fn transcript_loop(shared: &Arc<Shared>) {
     for c in shared.conns.lock().unwrap().iter() {
         let mut watches = c.watches.lock().unwrap();
         for (chat_id, w) in watches.iter_mut() {
+            let lock = selection::lock(shared, chat_id);
+            let Ok(_guard) = lock.try_lock() else { continue };
             if let Some(id) = w.resolve.clone() {
                 match registry_chat(&id).as_ref().and_then(agents::transcript_path) {
-                    Some(p) => (w.path, w.resolve) = (p, None),
-                    None => continue,
+                    Some(p) => {
+                        w.path = p;
+                        let starts = line_starts(&w.path);
+                        w.offset = starts[w.native_from.min(starts.len() - 1)];
+                        w.resolve = None;
+                    }
+                    None => {}
+
                 }
             }
             let from = w.next_line;
@@ -630,6 +675,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             return Ok(json!({
                 "version": PROTOCOL_VERSION, "host": here, "host_id": here, "label": hosts::label(&here),
                 "build": env!("CARGO_PKG_VERSION"), "commit": env!("AGENT_BOXD_COMMIT"),
+                "pid": std::process::id(),
             }));
         }
         Call::Subscribe { from_seq } => {
@@ -664,6 +710,8 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                 Some((parent, agent)) => (parent.to_string(), Some(agent.to_string())),
                 None => (chat_id.clone(), None),
             };
+            let lock = selection::lock(shared, &lookup);
+            let _guard = lock.lock().unwrap();
             let chat = registry_chat(&lookup).ok_or("no such chat")?;
             let reg_id = chat.get("id").and_then(|v| v.as_str()).unwrap_or(&lookup).to_string();
             let kind = agents::of(&chat);
@@ -685,16 +733,15 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                 }
                 None => reg_id.clone(),
             };
-            let mut w = Watch::new(path.clone(), agents::parser(&kind));
+            let mut w = selection::watch(&chat, path.clone(), agents::parser(&kind), agent.is_none());
             if found.is_none() && agent.is_none() {
                 w.resolve = Some(reg_id);
             }
             // An older page: lines before `before`, leaving the watch alone.
             if let Some(b) = before {
                 let n = tail.unwrap_or(config::count("transcript_page", 600));
-                let starts = line_starts(&path);
                 let start = b.saturating_sub(n);
-                return Ok(json!({ "entries": read_range(&path, &starts, start, b, &w.parse), "from": start }));
+                return Ok(json!({ "entries": watch_range(&w, start, b), "from": start }));
             }
             let (from, entries) = match tail.filter(|_| from == 0) {
                 Some(n) => read_tail(&mut w, n),
@@ -769,6 +816,15 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             chat_tool(&["archive", &chat_id], "chat_timeout_secs", 120)
         }
         Call::ChatControl { chat_id, request } => {
+            if request["subtype"] == "create_designer" {
+                return selection::designer(shared, &request);
+            }
+            if request["subtype"] == "import_context" {
+                return selection::import(shared, &chat_id, &request);
+            }
+            if request["subtype"] == "select_model" {
+                return selection::select(shared, &chat_id, &request);
+            }
             let c = shared.sdk.running(&chat_id).ok_or("the chat isn't running")?;
             let r = c.request(request.clone())?;
             // What was set outlives the process: a resume starts from it.
@@ -831,7 +887,18 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             let o = util::run("tmux", &["new-session", "-d", "-s", &session, &cmd], &[], None, util::tmux_wait());
             if o.ok { Ok(json!({ "session": session })) } else { Err(o.message()) }
         }
-        Call::ChatSend { chat_id, text } => {
+        Call::ChatDelivery { chat_id, delivery_id } => delivery::read(&chat_id, &delivery_id),
+        Call::ChatSend { chat_id, text, delivery_id } => {
+            let lock = selection::lock(shared, &chat_id);
+            let _guard = lock.lock().unwrap();
+            let delivery_id = delivery_id.unwrap_or_else(agent_box_protocol::delivery_id);
+            let (mut receipt, replayed) = delivery::begin(&chat_id, &delivery_id, &text)?;
+            if replayed { return Ok(json!({"delivery": receipt.status(), "replayed": true})); }
+            let mut attempted = false;
+            let mut acknowledged = false;
+            let result = (|| -> Result<Value, String> {
+            selection::apply(shared, &chat_id)?;
+            let (text, context) = selection::message(&chat_id, &text)?;
             // Pasted as one bracketed paste, then Enter: Claude Code sees exactly where the paste ends, so
             // the Enter submits it with no wait (typing it in took a half-second pause and a Python start).
             let target = format!("={}:", util::chat_session(&chat_id));
@@ -848,14 +915,30 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                     handle(shared, conn, Call::ChatStart { chat_id: chat_id.clone() })?;
                 }
                 let c = sdk_start(shared, &chat_id)?;
-                c.send(text.trim(), vec![])?;
+                attempted = true;
+                c.send_with_id(text.trim(), vec![], Some(&delivery_id))?;
+                acknowledged = c.acknowledged_send();
+                selection::delivered(&chat_id, context)?;
                 return Ok(json!({}));
             }
             if !ok(&["has-session", "-t", &target]) {
-                // Not running: bin/chat resumes it first (send_resumes), which can take a while for a long chat.
-                return chat_tool(&["send", &chat_id, &text], "chat_send_timeout_secs", 150);
+                if !config::flag("send_resumes", true) {
+                    return Err("The chat isn't running".into());
+                }
+                handle(shared, conn, Call::ChatStart { chat_id: chat_id.clone() })?;
+                let prompt = agents::text(&kind, "prompt_char", "❯");
+                let deadline = std::time::Instant::now() + config::secs("send_resume_wait_secs", 90);
+                loop {
+                    let pane = util::run("tmux", &["capture-pane", "-p", "-e", "-t", &target], &[], None, util::tmux_wait()).stdout;
+                    if model::typed_input(&pane, &prompt).is_some_and(|text| text.is_empty()) { break; }
+                    if std::time::Instant::now() >= deadline {
+                        return Err("The agent hasn't opened its input yet; your message hasn't been sent".into());
+                    }
+                    std::thread::sleep(config::ms("send_ready_poll_ms", 100));
+                }
             }
             let buf = format!("abx-{}", &chat_id[..chat_id.len().min(8)]);
+            attempted = true;
             if !(ok(&["set-buffer", "-b", &buf, "--", &text]) && ok(&["paste-buffer", "-p", "-d", "-b", &buf, "-t", &target])) {
                 return Err("couldn't type into the chat".into());
             }
@@ -880,11 +963,21 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                     break;
                 }
             }
+            selection::delivered(&chat_id, context)?;
             // A new Codex chat's session (and rollout) starts with its first message: record it now.
             if chat.as_ref().is_some_and(|c| agents::format(&kind) == "codex" && c.get("session_id").is_none()) {
                 let _ = chat_tool(&["_session", &chat_id, "--background"], "chat_session_timeout_secs", 10);
             }
             Ok(json!({}))
+            })();
+            let status = if result.is_ok() { if acknowledged { "accepted" } else { "submitted" } }
+                else if attempted { "uncertain" } else { "failed" };
+            receipt.finish(status, result.as_ref().err().map(String::as_str)).map_err(|error| format!("DELIVERY_UNCERTAIN: Could not save message receipt: {error}"))?;
+            match result {
+                Ok(mut value) => { value["delivery"] = receipt.status(); Ok(value) }
+                Err(error) if attempted => Err(format!("DELIVERY_UNCERTAIN: {error}. Inspect the conversation before resending.")),
+                Err(error) => Err(error),
+            }
         }
         Call::ChatKeys { chat_id, keys } => {
             // An SDK chat has no keys: Escape stops the turn, anything else has no meaning there.

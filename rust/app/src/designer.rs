@@ -16,12 +16,27 @@ pub struct Designer {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     pub working: bool,
+    /** The model changed: the next message starts a new process (resuming the session) with it. */
+    restart: bool,
 }
 
 pub enum Out {
     Entry(Value),
     Done { error: Option<String> },
     Exited,
+}
+
+fn model_file() -> PathBuf {
+    settings::dir().join("designer-model")
+}
+
+/** The model the designer runs (`designer.model` action), else settings `designer.model`; None: Claude's default. */
+pub fn model() -> Option<String> {
+    std::fs::read_to_string(model_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| config().0.get("model").and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty()))
 }
 
 fn session_file() -> PathBuf {
@@ -133,6 +148,12 @@ impl Designer {
         self.working = false;
     }
 
+    /** Picks the model (empty: Claude's default). The conversation carries on with it from the next message. */
+    pub fn set_model(&mut self, model: &str) {
+        let _ = if model.trim().is_empty() { std::fs::remove_file(model_file()) } else { std::fs::write(model_file(), model.trim()) };
+        self.restart = true;
+    }
+
     /** Continue an earlier conversation: the next message resumes it. */
     pub fn switch_to(&mut self, id: &str) {
         self.reset();
@@ -150,6 +171,12 @@ impl Designer {
 
     /** Sends a message, starting (or resuming) the session first; output lines arrive on `tx`. */
     pub fn send(&mut self, text: &str, tx: flume::Sender<Out>) -> Result<(), String> {
+        if std::mem::take(&mut self.restart) && !self.working {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+            }
+            self.stdin = None;
+        }
         if self.stdin.is_none() {
             self.start(tx)?;
         }
@@ -171,7 +198,9 @@ impl Designer {
         let mode = cfg.get("permission_mode").and_then(|v| v.as_str()).unwrap_or("acceptEdits").to_string();
         let claude = cfg.get("claude").and_then(|v| v.as_str()).map(crate::script::expand).unwrap_or_else(|| format!("{home}/.local/bin/claude"));
         let prompt = cfg.get("prompt").and_then(|v| v.as_str()).unwrap_or(PROMPT).to_string();
-        let mut cmd = Command::new(claude);
+        let launcher = settings::source_dir().join("bin/designer-agent");
+        let mut cmd = Command::new("python3");
+        cmd.arg(launcher).arg(claude);
         cmd.current_dir(settings::dir())
             .env("PATH", path)
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
@@ -180,7 +209,11 @@ impl Designer {
         for dir in list("add_dirs", &["~/.agent-box/uploads"]) {
             cmd.args(["--add-dir", &crate::script::expand(&dir)]);
         }
+        cmd.args(["--add-dir", &settings::source_dir().to_string_lossy()]);
         cmd.args(["--append-system-prompt", &prompt]);
+        if let Some(m) = model() {
+            cmd.args(["--model", &m]);
+        }
         // The app plays its own sounds (settings `sounds`); unless `designer.hooks`, Claude Code hooks (such
         // as a Stop sound) would fire on every designer reply too.
         if cfg.get("hooks").and_then(|v| v.as_bool()) != Some(true) {

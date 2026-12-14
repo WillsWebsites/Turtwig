@@ -910,12 +910,43 @@ impl Workspace {
             state.splice(head..old.len() - tail, new.len() - tail - head);
             entry.1 = keys;
         }
-        // Rows off screen keep their last height until they scroll into view; content may have changed,
-        // which only a new context (or a frame drawing every region) can bring.
-        let generation = (self.ctx_generation.get(), self.settings_rev);
-        if self.refresh_now || self.list_generations.insert(id.to_string(), generation) != Some(generation) {
-            state.remeasure_items(0..rows.len());
+        // Re-measure only the rows whose data changed (or every row when settings changed). The context is
+        // rebuilt often (every perf.context_max_age_ms), and re-measuring every row on each rebuild drew the
+        // list at stale heights for a frame: a flash on clicks anywhere in the window.
+        let sigs: Vec<u64> = rows
+            .iter()
+            .map(|r| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                r.2.hash(&mut h);
+                // The row's own item (its `as` name); a row without `for` has none and hashes only its key.
+                if r.0.get("as").is_some() || r.2.ends_with(']') {
+                    let name = r.0.get("as").and_then(Value::as_str).unwrap_or("item");
+                    serde_json::to_string(&to_json(&super::expr::first_field(&r.1, name))).unwrap_or_default().hash(&mut h);
+                }
+                h.finish()
+            })
+            .collect();
+        let rev = self.settings_rev;
+        match self.list_generations.get(id) {
+            Some((r, old)) if *r == rev => {
+                let n = rows.len().min(state.item_count());
+                let mut i = 0;
+                while i < n {
+                    if old.get(i) == sigs.get(i) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    while i < n && old.get(i) != sigs.get(i) {
+                        i += 1;
+                    }
+                    state.remeasure_items(start..i);
+                }
+            }
+            _ => state.remeasure_items(0..rows.len()),
         }
+        self.list_generations.insert(id.to_string(), (rev, sigs));
         entry.2 = std::rc::Rc::new(rows);
         let list_id = id.to_string();
         let owner = super::region::owner();

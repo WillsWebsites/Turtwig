@@ -45,6 +45,7 @@ struct Inner {
     live: Option<Value>,
     partial_json: HashMap<usize, String>,
     last_live_sent: Option<Instant>,
+    acknowledged_send: bool,
 }
 
 pub struct SdkChat {
@@ -118,6 +119,7 @@ impl Sdk {
                 live: None,
                 partial_json: HashMap::new(),
                 last_live_sent: None,
+                acknowledged_send: false,
             }),
             pending: Mutex::new(HashMap::new()),
             notices: self.notices.clone(),
@@ -137,7 +139,14 @@ impl Sdk {
             });
         }
         // The CLI answers `initialize` with its commands; the answer isn't needed, only that it's up.
-        let _ = chat.control(json!({ "subtype": "initialize", "hooks": {} }), config::secs("sdk_init_timeout_secs", 30));
+        let initialized = match chat.control(json!({ "subtype": "initialize", "hooks": {} }), config::secs("sdk_init_timeout_secs", 30)) {
+            Ok(value) => value,
+            Err(error) => {
+                self.stop(chat_id);
+                return Err(format!("Agent initialization failed: {error}"));
+            }
+        };
+        chat.inner.lock().unwrap().acknowledged_send = initialized.pointer("/turtwig/acknowledged_send").and_then(Value::as_bool) == Some(true);
         chat.changed();
         Ok(chat)
     }
@@ -182,6 +191,12 @@ impl SdkChat {
 
     /** A user message: text, with attachments (`{type: "image", source: …}` blocks) after it. */
     pub fn send(&self, text: &str, blocks: Vec<Value>) -> Result<(), String> {
+        self.send_with_id(text, blocks, None)
+    }
+
+    pub fn acknowledged_send(&self) -> bool { self.inner.lock().unwrap().acknowledged_send }
+
+    pub fn send_with_id(&self, text: &str, blocks: Vec<Value>, message_id: Option<&str>) -> Result<(), String> {
         let mut content = vec![];
         if !text.is_empty() {
             content.push(json!({ "type": "text", "text": text }));
@@ -190,14 +205,22 @@ impl SdkChat {
         if content.is_empty() {
             return Err("nothing to send".into());
         }
-        self.write(&json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "session_id": null }))?;
         {
             let mut i = self.inner.lock().unwrap();
             i.state = "working".into();
             i.waiting = None;
         }
+        let acknowledged = self.inner.lock().unwrap().acknowledged_send;
+        let sent = if acknowledged {
+            self.control(json!({"subtype": "turtwig_send", "content": content, "message_id": message_id}), config::secs("sdk_send_timeout_secs", 60)).map(|_| ())
+        } else {
+            self.write(&json!({ "type": "user", "message": { "role": "user", "content": content }, "parent_tool_use_id": null, "session_id": null }))
+        };
+        if sent.is_err() {
+            self.inner.lock().unwrap().state = "idle".into();
+        }
         self.changed();
-        Ok(())
+        sent
     }
 
     /** A control request to the process, answered within `timeout` (its `response` object). */
@@ -238,8 +261,8 @@ impl SdkChat {
             Some("set_model") => i.model = r.get("model").or(request.get("model")).and_then(Value::as_str).map(str::to_string),
             Some("set_permission_mode") => i.mode = r.get("mode").or(request.get("mode")).and_then(Value::as_str).map(str::to_string),
             Some("apply_flag_settings") => {
-                if let Some(e) = request.pointer("/settings/effortLevel").and_then(Value::as_str) {
-                    i.effort = Some(e.to_string());
+                if let Some(effort) = request.pointer("/settings/effortLevel") {
+                    i.effort = r.get("effort").unwrap_or(effort).as_str().map(str::to_string);
                 }
             }
             _ => {}
@@ -539,6 +562,7 @@ mod tests {
                 live: None,
                 partial_json: HashMap::new(),
                 last_live_sent: None,
+                acknowledged_send: false,
             }),
             pending: Mutex::new(HashMap::new()),
             notices: tx,
