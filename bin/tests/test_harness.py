@@ -110,6 +110,18 @@ class CodexProtocol(unittest.TestCase):
 
 
 class UpdateRecovery(unittest.TestCase):
+    def test_launch_uses_installed_path_and_tracks_app_instead_of_open(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'TURTWIG_UPDATE_DIR': folder}):
+            updater = app_update.Updater()
+            with patch.object(updater, 'installed_pid', return_value=123), patch.object(subprocess, 'run') as run:
+                app = updater.launch()
+                run.assert_called_once_with(['/usr/bin/open', str(updater.destination)], check=True)
+                self.assertEqual(app.pid, 123)
+                run.return_value.stdout = '/some/other/app'
+                with patch.object(os, 'kill') as kill:
+                    app.terminate()
+                    kill.assert_not_called()
+
     def test_status_detects_an_interrupted_worker_and_retains_recovery_paths(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {'TURTWIG_UPDATE_DIR': temporary}):
             updater = app_update.Updater()
@@ -133,7 +145,11 @@ class UpdateRecovery(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app_update.publish(folder / 'missing.app', installed)
             self.assertEqual((installed / 'Contents/MacOS/Turtwig').read_text(), 'old')
+            identity = installed.stat().st_ino
             previous = app_update.publish(staged, installed)
+            self.assertEqual(installed.stat().st_ino, identity)
+            self.assertEqual(previous.suffix, '.backup')
+            self.assertEqual(list(folder.rglob('*.app')), [installed])
             self.assertEqual((previous / 'Contents/MacOS/Turtwig').read_text(), 'old')
             self.assertEqual((installed / 'Contents/MacOS/Turtwig').read_text(), 'new')
 

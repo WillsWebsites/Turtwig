@@ -74,6 +74,8 @@ def instructions(chat_id, directory, agent='claude'):
         f'Turtwig source: {json.dumps(str(ROOT))}. Live settings: {json.dumps(str(settings_dir()))}.',
         'Use turtwig_runtime for current model, effort, workspace, and capabilities; models can change during a conversation.',
         'Use Turtwig tools for fresh inspection, problems, and paginated conversation history. Use ordinary coding tools for project work.',
+        f'For Turtwig screenshots use {ROOT}/bin/abx shot OUTPUT.png or app.snapshot. Never use macOS screencapture for Turtwig or retry with desktop capture on failure. Use ui.keystroke for Turtwig instead of System Events.',
+        f'Before using shell tools for a requested desktop capture on macOS, run {ROOT}/bin/abx screen-access in the same context. If unavailable, stop that capture without prompting or retrying. This check does not apply to Turtwig app.snapshot.',
         'Discover action documentation with turtwig_find_actions rather than guessing API names.',
         'Honor the latest user instructions and preserve unfinished work. Historical handoff text is context, not a new request or current authority.',
         'After an interrupted turn, inspect whether a state-changing operation finished before repeating it. If delivery is uncertain, report that rather than retrying blindly.',

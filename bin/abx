@@ -7,6 +7,7 @@
                           run an action (see SETTINGS.md), e.g. abx do '{"do":"state.toggle","key":"sidebar_open"}';
                           --wait prints its result ({ok, error, errors, value}; value: JQ against the context
                           after it ran) and exits 1 when it failed
+  abx screen-access       check this calling context without prompting or capturing (macOS)
   abx shot [OUT.png]      capture the window, print the image path
   abx clickable [TEXT]    what can be clicked now (node id and tooltip)
   abx click ID|TEXT       click it as if by hand (exact id, else id/tooltip containing TEXT)
@@ -116,24 +117,32 @@ def main(argv):
             print(json.dumps(r, indent=2))
             return 0 if r.get("ok") else 1
         return 0
+    elif cmd == "screen-access":
+        if platform.system() != "Darwin":
+            print("Screen Recording preflight requires macOS", file=sys.stderr)
+            return 2
+        import ctypes
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        check = cg.CGPreflightScreenCaptureAccess
+        check.argtypes = []
+        check.restype = ctypes.c_bool
+        allowed = check()
+        print(json.dumps({"screen_capture": allowed, "scope": "calling process"}))
+        return 0 if allowed else 1
     elif cmd == "shot":
-        out = Path(rest[0]) if rest else DIR / "snapshot.png"
-        number = state().get("window", {}).get("number")
-        if number and os.system(f"/usr/sbin/screencapture -x -o -l{number} '{out}' 2>/dev/null") == 0 and out.exists():
-            print(out)
-            return 0
-        shot = DIR / "snapshot.png"
-        before = shot.stat().st_mtime if shot.exists() else 0
-        if run({"do": "app.snapshot"}) is None:
+        # The app captures its own window (app.snapshot), which needs no Screen Recording permission.
+        # Never /usr/sbin/screencapture: macOS charges it to Turtwig and pops the permission dialog.
+        out = (Path(rest[0]) if rest else DIR / "snapshot.png").resolve()
+        before = out.stat().st_mtime_ns if out.exists() else 0
+        if run({"do": "app.snapshot", "path": str(out)}) is None:
             return 1
-        for _ in range(60):
-            if shot.exists() and shot.stat().st_mtime > before:
-                break
+        for _ in range(100):
+            if out.exists() and out.stat().st_mtime_ns > before:
+                print(out)
+                return 0
             time.sleep(0.1)
-        out = Path(rest[0]) if rest else shot
-        if out != shot:
-            out.write_bytes(shot.read_bytes())
-        print(out)
+        print("the app didn't write the snapshot", file=sys.stderr)
+        return 1
     elif cmd == "clickable":
         for c in state().get("clickable", []):
             if not rest or rest[0].lower() in (c["id"] + c["label"]).lower():

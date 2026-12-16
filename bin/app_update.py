@@ -1,5 +1,6 @@
 """Staged native app installation and recovery, owned outside the UI process."""
 
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -37,17 +38,66 @@ def publish(staged, destination):
     if staged.resolve() == destination.resolve():
         raise ValueError('The staged and installed bundles must be separate')
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backup = destination.parent / ('.Turtwig-rollback-' + uuid.uuid4().hex + '.app')
-    had_previous = destination.exists()
-    if had_previous:
-        os.replace(destination, backup)
-    try:
+    # Finder-hidden .app copies still compete for the bundle ID in Launch Services.
+    # Keep the intact signed bundle, but outside Applications without an app suffix.
+    archive = (runtime.agent_home() / 'updates/rollbacks'
+               if destination == Path.home() / 'Applications/Turtwig.app'
+               else destination.parent / '.turtwig-rollbacks')
+    backup = archive / (uuid.uuid4().hex + '.backup')
+    if not destination.exists():
         os.replace(staged, destination)
+        return None
+    archive.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # macOS can track a renamed app by file ID. Leave the installed directory
+    # in place and atomically exchange its signed Contents with the new build.
+    os.replace(staged, backup)
+    try:
+        if sys.platform == 'darwin':
+            swap = ctypes.CDLL(None, use_errno=True).renamex_np
+            swap.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            if swap(os.fsencode(backup / 'Contents'), os.fsencode(destination / 'Contents'), 2):  # RENAME_SWAP
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+        else:  # Portable recovery tests on non-Mac development hosts.
+            old = backup / 'previous'
+            os.replace(destination / 'Contents', old)
+            try:
+                os.replace(backup / 'Contents', destination / 'Contents')
+            except BaseException:
+                os.replace(old, destination / 'Contents')
+                raise
+            os.replace(old, backup / 'Contents')
     except BaseException:
-        if had_previous:
-            os.replace(backup, destination)
+        os.replace(backup, staged)
         raise
-    return backup if had_previous else None
+    return backup
+
+
+class LaunchedApp:
+    """Launch Services owns the process. Only signal the exact installed executable."""
+    def __init__(self, pid, executable):
+        self.pid = pid
+        self.executable = executable
+
+    def poll(self):
+        result = subprocess.run(['/bin/ps', '-p', str(self.pid), '-o', 'comm='],
+                                capture_output=True, text=True)
+        return None if result.stdout.strip() == self.executable else 'exited'
+
+    def terminate(self):
+        if self.poll() is None:
+            os.kill(self.pid, signal.SIGTERM)
+
+    def kill(self):
+        if self.poll() is None:
+            os.kill(self.pid, signal.SIGKILL)
+
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while self.poll() is None:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(self.executable, timeout)
+            time.sleep(0.1)
 
 
 class Updater:
@@ -137,13 +187,7 @@ class Updater:
             health = {}
         process_id = health.get('pid')
         if process_id is None:
-            listing = subprocess.run(['/bin/ps', '-axo', 'pid=,comm='], capture_output=True, text=True, check=True)
-            executable = str(self.destination / 'Contents/MacOS/Turtwig')
-            matches = [int(line.strip().split(None, 1)[0]) for line in listing.stdout.splitlines()
-                       if len(line.strip().split(None, 1)) == 2 and line.strip().split(None, 1)[1] == executable]
-            if len(matches) > 1:
-                raise RuntimeError('Multiple installed Turtwig processes are running; activation needs one owner')
-            process_id = matches[0] if matches else None
+            process_id = self.installed_pid()
         if process_id is not None:
             api = runpy.run_path(str(runtime.ROOT / 'bin/abx'))
             api['run']({'do': 'app.quit'}, wait=False, quiet=True)
@@ -162,9 +206,26 @@ class Updater:
         except ProcessLookupError:
             return False
 
+    def installed_pid(self):
+        listing = subprocess.run(['/bin/ps', '-axo', 'pid=,comm='], capture_output=True, text=True, check=True)
+        executable = str(self.destination / 'Contents/MacOS/Turtwig')
+        matches = [int(line.strip().split(None, 1)[0]) for line in listing.stdout.splitlines()
+                   if len(line.strip().split(None, 1)) == 2 and line.strip().split(None, 1)[1] == executable]
+        if len(matches) > 1:
+            raise RuntimeError('Multiple installed Turtwig processes are running; activation needs one owner')
+        return matches[0] if matches else None
+
     def launch(self):
-        return subprocess.Popen([str(self.destination / 'Contents/MacOS/Turtwig')],
-                                stdin=subprocess.DEVNULL, start_new_session=True)
+        # A direct exec from the detached installer can inherit the old app's
+        # privacy attribution. Launch the exact bundle through Launch Services.
+        subprocess.run(['/usr/bin/open', str(self.destination)], check=True)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            pid = self.installed_pid()
+            if pid is not None:
+                return LaunchedApp(pid, str(self.destination / 'Contents/MacOS/Turtwig'))
+            time.sleep(0.1)
+        raise RuntimeError('Launch Services did not start the installed Turtwig')
 
     def verify_bundle(self, target):
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(target)], check=True)
@@ -175,7 +236,7 @@ class Updater:
         api['run']({'do': 'app.activate'}, wait=False, quiet=True, pickup=1)
         while time.monotonic() < deadline:
             if child.poll() is not None:
-                raise RuntimeError(f'Turtwig exited during trial startup ({child.returncode})')
+                raise RuntimeError(f'Turtwig exited during trial startup ({child.pid})')
             try:
                 health = self.app({'do': 'inspect.refresh'}, '{pid:.app.pid,build_id:.app.build_id,error:.app.settings_error}', timeout=2)
                 same_process = health.get('pid') == child.pid or (health.get('pid') is None and not build_id)
