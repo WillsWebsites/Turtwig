@@ -190,7 +190,10 @@ class Updater:
             process_id = self.installed_pid()
         if process_id is not None:
             api = runpy.run_path(str(runtime.ROOT / 'bin/abx'))
-            api['run']({'do': 'app.quit'}, wait=False, quiet=True)
+            # A busy UI can take longer than abx's default pickup window.
+            picked_up = api['run']({'do': 'app.quit'}, wait=False, quiet=True, pickup=25)
+            if not picked_up and self.alive(process_id):
+                raise RuntimeError('Turtwig did not pick up the quit request; the installed bundle was left intact')
             deadline = time.monotonic() + 20
             while self.alive(process_id):
                 if time.monotonic() >= deadline:
