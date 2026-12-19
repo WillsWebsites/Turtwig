@@ -302,6 +302,11 @@ def agent_box_dir(hid=None):
 
 def repos():
     """REPOS, then the `repos` option, then this host's own `repos` (an entry's null key removes it)."""
+    # Personal installs use exactly the folders picked on this Mac. Never
+    # merge a same-named local checkout with a work profile's GitLab metadata.
+    local = option("local_projects")
+    if isinstance(local, dict):
+        return {k: v for k, v in local.items() if isinstance(v, dict) and v.get("primary")}
     out = merged(REPOS, option("repos", {}))
     for key, over in (host().get("repos") or {}).items():
         if over is None:

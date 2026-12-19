@@ -101,7 +101,15 @@ pub fn seed(dir: &Path) -> std::io::Result<Vec<String>> {
             wrote.push(name.to_string());
         }
     }
+    // Do not install background integrations for work services in a local profile.
+    // Keep legacy profiles intact, including any customized copies of these scripts.
+    let local = std::fs::read_to_string(&settings).ok()
+        .and_then(|s| serde_json_lenient::from_str::<Value>(&s).ok())
+        .is_some_and(|cfg| cfg["daemon"]["local_projects"].is_object());
     for (name, text) in BASELINE_SCRIPTS {
+        if local && matches!(*name, "redo_agents.rs" | "redo_chat.rs" | "datadog_monitors.rs" | "orchestrator.rs" | "mr_drawer.rs") {
+            continue;
+        }
         let p = dir.join("scripts").join(name);
         if !p.exists() {
             std::fs::write(&p, portable_text(text))?;
@@ -178,6 +186,12 @@ mod tests {
         }
         let config: Value = serde_json_lenient::from_str(BASELINE_SETTINGS).unwrap();
         assert!(config["components"]["ClosedChats"].is_object());
+        assert_eq!(config["daemon"]["forge"], "github");
+        assert_eq!(config["daemon"]["local_projects"], serde_json::json!({"turtwig":{"primary":"~/dev/turtwig"}}));
+        assert_eq!(config["setup"]["tools"][2]["key"], "gh");
+        assert!(config["events"]["setup.check"].to_string().contains("check-personal"));
+        assert!(!dir.join("scripts/redo_agents.rs").exists());
+        assert!(!dir.join("scripts/datadog_monitors.rs").exists());
         assert_eq!(config["hosts"]["box"]["connection"]["enabled"], false);
         assert_eq!(config["daemon"]["auto_approve_mcp"]["modes"], serde_json::json!([]));
         assert!(seed(&dir).unwrap().is_empty(), "a second seed writes nothing");
@@ -203,9 +217,10 @@ mod tests {
         for part in ["settings.jsonc", "ui-state.json"] {
             assert!(!std::fs::read_to_string(dir.join(part)).unwrap().contains("/Users/"), "{part}");
         }
-        for (name, _) in BASELINE_SCRIPTS {
+        for entry in std::fs::read_dir(dir.join("scripts")).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
             // A file viewer may check for the generic macOS home prefix.
-            let script = std::fs::read_to_string(dir.join("scripts").join(name)).unwrap();
+            let script = std::fs::read_to_string(dir.join("scripts").join(&name)).unwrap();
             assert!(!script.replace("/Users/\"", "").contains("/Users/"), "{name}");
         }
         assert_eq!(portable_text("cd /Users/jarron.conover/redo && ls \"/Users/x/y\""), "cd ~/redo && ls \"~/y\"");

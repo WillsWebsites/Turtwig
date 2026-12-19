@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """What the app's setup guide checks and does, each printing one JSON object.
 
+  setup check-personal        local CLI installation and sign-in status only
   setup check                 the agents, tools and machines it can see
   setup box HOST              can it reach HOST over ssh, and is Turtwig there
   setup box-install HOST      clone (or update) Turtwig on HOST and boot it
@@ -38,6 +39,26 @@ def https_url(url):
     """The https form of a git URL, for a machine without this one's ssh key."""
     m = re.match(r"^(?:ssh://)?git@([^:/]+)[:/](.+)$", url)
     return f"https://{m.group(1)}/{m.group(2)}" if m else url
+
+
+def check_personal():
+    """Only return status flags. CLI output can include account details."""
+    result = {}
+    for cmd in (["codex", "login", "status"], ["claude", "auth", "status"],
+                ["gh", "auth", "status", "--hostname", "github.com"]):
+        tool = cmd[0]
+        installed = bool(shutil.which(tool))
+        signed_in = False
+        if installed:
+            code, out, _ = run(cmd, timeout=12)
+            signed_in = code == 0
+            if tool == "claude" and signed_in:
+                try:
+                    signed_in = json.loads(out).get("loggedIn") is True
+                except (ValueError, AttributeError):
+                    signed_in = False
+        result[tool] = {"installed": installed, "signed_in": signed_in}
+    return result
 
 
 def check():
@@ -129,7 +150,7 @@ def finish():
 
 
 def main(argv):
-    cmds = {"check": check, "box": box, "box-install": box_install, "backup-create": backup_create,
+    cmds = {"check-personal": check_personal, "check": check, "box": box, "box-install": box_install, "backup-create": backup_create,
             "backup-check": backup_check, "finish": finish}
     if not argv or argv[0] not in cmds:
         sys.exit(__doc__)

@@ -29,9 +29,10 @@ always-on Coder workspace (the box), plus the tooling both machines share.
 
 ## Install on a Mac
 
-Use a Mac with Xcode Command Line Tools, Rust via rustup, CMake, and GitHub access
-to this private repository. If you use Homebrew, install CMake with
-`brew install cmake`. Sign in to GitHub as WillsWebsites before cloning.
+Install Xcode Command Line Tools and Rust via rustup. With Homebrew, run
+`brew install cmake jq flock tmux gh` for the build, setup hooks, terminal
+tiles and GitHub CLI. Use the WillsWebsites account with GitHub SSH access
+to this private repository for the clone below.
 
 ```bash
 git clone git@github.com:WillsWebsites/Turtwig.git ~/dev/turtwig
@@ -40,15 +41,23 @@ bin/install
 ```
 
 The first build downloads Chromium and can take several minutes. The installer
-opens the app from ~/Applications. Use the setup guide to connect your local
-Codex or Claude CLI. The Coder workspace and separate backup repository are
-optional. You can reopen setup with **Set up Turtwig…** in the command palette.
+opens the app from ~/Applications. In **Set up Turtwig…**, sign in with
+the accounts you use on this Mac. For Codex use your ChatGPT account, for
+Claude Code use your Claude account, and for GitHub use the GitHub CLI.
+Choose a default model available on your plan. You can rerun setup from the command
+palette. Turtwig uses each CLI’s local credentials. Check for existing API
+keys in your shell environment if you intend to use subscription billing.
 
-The first launch seeds the tile layout, browser, chat history controls, companion
-agents, file drawer, provider icons and theme from [user-settings](user-settings/).
-New agents start in ~/dev/turtwig. Use the project picker to switch checkouts.
-Sign in to browser sites separately on this Mac. Your chat history, tabs, cookies,
-drafts and credentials stay on the original machine.
+Clone your personal repositories wherever you prefer. In setup or **New Tile**,
+use the folder-plus button to add one or several folders. The selected project
+determines where ⌘N and new terminals start. The minus button only removes
+the entry from the picker. Turtwig's own checkout stays available.
+
+A fresh install starts with GitHub and local projects. It needs no work
+repositories, GitLab account, Coder workspace or shared backup. The
+[user-settings](user-settings/) baseline includes the tile layout, browser,
+chat history controls, companions, file drawer, provider icons and theme.
+Your existing chats, tabs, cookies, drafts and sign-ins stay on the original Mac.
 
 ### Update an existing checkout
 

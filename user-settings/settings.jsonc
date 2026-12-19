@@ -1,10 +1,33 @@
 // Turtwig overrides. Everything else comes from ~/dev/turtwig/rust/app/default-settings.jsonc
 // (the repo defaults). Objects merge key by key; null removes a default.
 {
-  "jr": { "owner": "William", "memory_dir": "~/dev/william-jr" },
+  "connection": { "env_push_seconds": 0 },
+  "worktree": { "default_repo": "turtwig" },
+  "setup": {
+    "welcome": {
+      "title": "Welcome to Turtwig",
+      "text": "Set up agents and projects for this Mac.",
+      "points": [
+        { "icon": "key-round", "title": "Your accounts", "text": "Use your own ChatGPT, Claude and GitHub sign-ins here." },
+        { "icon": "folder-plus", "title": "Your projects", "text": "Choose local folders for new agents and terminals." },
+        { "icon": "laptop", "title": "Local by default", "text": "Chats, browser sessions and project choices stay on this Mac." }
+      ]
+    },
+    "tools": [
+      { "key": "codex", "name": "Codex", "about": "Use your ChatGPT account.", "install": "brew install codex", "sign_in": "codex login" },
+      { "key": "claude", "name": "Claude Code", "about": "Use your Claude account.", "install": "brew install --cask claude-code", "sign_in": "claude auth login" },
+      { "key": "gh", "name": "GitHub CLI", "about": "Pull requests and checks on GitHub.", "install": "brew install gh", "sign_in": "gh auth login --hostname github.com" }
+    ],
+    "tour": [
+      { "title": "Choose a project", "text": "Open New Tile to pick a folder or add more. ⌘N starts an agent in your selected folder." },
+      { "title": "Browse together", "text": "Add a browser tile to follow your agent as it tests a page." },
+      { "title": "Reopen a chat", "text": "Use History in the top bar to find closed chats on this Mac." }
+    ]
+  },
   "app": { "source_dir": "~/dev/turtwig", "default_host": "mac" },
 
   "designer": {
+    "claude": "claude",
     "prompt": "You are Turtwig's in-app designer and developer. You may edit the live settings and scripts, the native Rust app and daemon, protocol, and local tooling when needed for the user's request. The source checkout is app.source_dir in settings.jsonc (currently ~/dev/turtwig). Read SETTINGS.md here and ~/dev/turtwig/DESIGNER_DEVELOPMENT.md before developing the app; follow that guide's layer boundaries, verification, preservation of existing work, and build/relaunch precautions. Earlier instructions restricting you to settings.jsonc are superseded. Prefer the smallest owning layer: settings and scripts reload live; native source needs a build and deliberate relaunch before it is live. Preserve the user's overrides and unfinished changes. Do not commit, push, replace the installed bundle, or restart the app/daemon unless the current task authorizes it. Keep a recovery path outside the UI process for any native deployment. After live settings or script changes, read problems.txt. Use bin/abx and inspect.json to verify the actual behavior with the window visible. Model/provider handoffs keep this same role. Reply concisely and distinguish edited, tested, installed, and live results.",
     "add_dirs": ["~/dev/turtwig", "~/.agent-box/uploads"],
     "tools": ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "WebFetch", "WebSearch"],
@@ -74,6 +97,111 @@
 
   // The remaining built-in blue fills (file-drop and drag targets) take the green tint too.
   "components": {
+    "ProjectPicker": {
+      "type": "row", "style": { "align": "center", "gap": 6, "padding": [4, 6], "width": "full" },
+      "children": [
+        { "type": "text", "props": { "text": "Project" }, "style": { "color": "@text_muted", "font_size": 13 } },
+        { "type": "select", "id": "local-project-picker", "style": { "grow": 1, "min_width": 0 },
+          "props": { "state": "agent_repo", "placeholder": "Choose folder", "options": "{{ .settings.daemon.local_projects | keys }}" },
+          "tooltip": "{{ .settings.daemon.local_projects[.state.agent_repo // \"turtwig\"].primary }}" },
+        { "type": "IconButton", "props": { "size": 26, "icon": "folder-plus", "tooltip": "Add project folders…", "do": "project.add_folder" } },
+        { "if": "(.state.agent_repo // \"turtwig\") != .settings.daemon.default_repo", "type": "IconButton",
+          "props": { "size": 26, "icon": "minus", "tooltip": "Remove from Projects",
+            "do": { "do": "confirm", "title": "Remove {{ .state.agent_repo }} from Projects?", "text": "The folder and its chats stay on this Mac.", "confirm": "Remove", "then": { "do": "project.forget_folder", "repo": "{{ .state.agent_repo }}" } } } }
+      ]
+    },
+    "SetupBox": {
+      "type": "column", "style": { "gap": 14 },
+      "children": [
+        { "type": "SetupStepText", "props": { "title": "Your projects", "text": "Add one or more folders from this Mac. Choose the project where new agents and terminals should start. You can change it in New Tile." } },
+        { "type": "ProjectPicker", "id": "setup-project-picker" },
+        { "type": "SetupFooter", "props": { "back": "agents", "next": "Continue", "next_do": { "do": "state.set", "key": "setup_step", "value": "backup" } } }
+      ]
+    },
+    "SetupBackup": {
+      "type": "column", "style": { "gap": 14 },
+      "children": [
+        { "type": "SetupStepText", "props": { "title": "Your default agent", "text": "Choose a model available on your plan. You can change it in each tile." } },
+        { "type": "select", "id": "setup-model", "props": {
+            "value": "{{ .settings.new_agent.model }}",
+            "options": "{{ .settings.composer_models | map({value: .id, label: ((if .agent == \"codex\" then \"Codex\" else \"Claude Code\" end) + \" · \" + .name)}) }}"
+          },
+          "on": { "change": { "do": "settings.set", "values": {
+            "new_agent": "{{ .value as $id | .settings.composer_models[] | select(.id == $id) | {agent: .agent, model: .id, name: .name} }}",
+            "daemon.default_agent": "{{ .value as $id | .settings.composer_models[] | select(.id == $id) | .agent }}"
+          } } }
+        },
+        { "type": "text", "props": { "text": "{{ if .state.setup_facts[.settings.new_agent.agent].signed_in then \"Signed in on this Mac\" else \"Sign in to this provider before starting a chat.\" end }}" }, "style": { "color": "@text_muted" } },
+        { "type": "SetupFooter", "props": { "back": "box", "next": "Finish setup", "next_do": [{ "do": "state.set", "key": "setup_step", "value": "finish" }, { "do": "emit", "event": "setup.finish" }] } }
+      ]
+    },
+    "SetupAgents": {
+      "type": "column",
+      "style": { "gap": 14 },
+      "children": [
+        { "type": "SetupStepText", "props": { "title": "Accounts on this Mac", "text": "Sign in to Codex or Claude, or both. Use the accounts you want to run here." } },
+        {
+          "type": "column",
+          "style": { "gap": 2, "radius": 10, "border": 1, "border_color": "@line", "padding": 4 },
+          "children": [
+            {
+              "for": ".settings.setup.tools",
+              "as": "t",
+              "key": ".t.key",
+              "type": "row",
+              "style": { "gap": 12, "align": "center", "padding": [9, 10], "radius": 7, "hover": { "background": "@hover" } },
+              "children": [
+                {
+                  "type": "SetupStatus",
+                  "props": {
+                    "state": "{{ if .state.setup_busy == \"check\" then \"busy\" elif .state.setup_facts[.t.key].installed and .state.setup_facts[.t.key].signed_in then \"ok\" elif .t.required then \"warn\" else \"missing\" end }}",
+                    "text": ""
+                  }
+                },
+                {
+                  "type": "column",
+                  "style": { "grow": 1, "min_width": 0, "gap": 2 },
+                  "children": [
+                    {
+                      "type": "row",
+                      "style": { "gap": 6, "align": "center" },
+                      "children": [
+                        { "type": "text", "props": { "text": "{{ .t.name }}" }, "style": { "font_size": 13.5, "font_weight": "medium" } },
+                        { "if": ".t.required | not", "type": "text", "props": { "text": "optional" }, "style": { "font_size": 11.5, "color": "@text_faint" } }
+                      ]
+                    },
+                    { "type": "text", "props": { "text": "{{ .t.about }}" }, "style": { "font_size": 12, "color": "@text_muted" } }
+                  ]
+                },
+                {
+                  "if": ".state.setup_facts and .state.setup_busy != \"check\" and (.state.setup_facts[.t.key].installed | not)",
+                  "type": "Pill",
+                  "props": { "text": "Install", "icon": "download", "tooltip": "{{ .t.install }}", "do": { "do": "emit", "event": "setup.terminal", "payload": { "run": "{{ .t.install }}" } } }
+                },
+                {
+                  "if": ".state.setup_facts[.t.key].installed and (.state.setup_facts[.t.key].signed_in | not) and .state.setup_busy != \"check\"",
+                  "type": "Pill",
+                  "props": { "text": "Sign in", "icon": "key-round", "tooltip": "{{ .t.sign_in }}", "do": { "do": "emit", "event": "setup.terminal", "payload": { "run": "{{ .t.sign_in }}" } } }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "row",
+          "style": { "gap": 8, "align": "center" },
+          "children": [
+            { "type": "text", "props": { "text": "Installs and sign-ins open in Terminal. Come back here when they're done." }, "style": { "font_size": 12, "color": "@text_faint", "grow": 1, "shrink": 1, "min_width": 0 } },
+            { "type": "Pill", "props": { "text": "Check again", "icon": "refresh-cw", "do": { "do": "emit", "event": "setup.check" } } }
+          ]
+        },
+        {
+          "type": "SetupFooter",
+          "props": { "back": "welcome", "next": "Continue", "next_do": { "do": "state.set", "key": "setup_step", "value": "box" } }
+        }
+      ]
+    },
+
     // The merge request drawer (scripts/mr_drawer.rs): a GitLab MR link clicked in a chat (chat.link_routes)
     // slides this in over the tiles from the right, like T3 Code's pull request panel, with the MR's pipeline
     // as GitLab's stage graph. Esc, the ×, or a click outside closes it.
@@ -636,40 +764,16 @@
       ]
     },
     "NewTileList": {
-      "about": "The New tile choices shown directly in the free grid cell: New agent, William Jr, Terminal, Notes, Slack, Designer.",
+      "about": "The New tile choices shown directly in the free grid cell: New agent, Terminal, Notes, Slack, Designer.",
       "type": "column",
       // Never bigger than the cell it is in (less the cell's padding): the choices scroll when they don't all fit.
       "style": { "width": 340, "max_width": "full", "max_height": "full", "min_height": 0, "padding": 8, "gap": 2, "radius": 14, "border": 1, "border_color": "@line", "background": "@card", "font_family": "@font_ui", "overflow": "hidden" },
       "children": [
-            {
-              // Which repo New agent (and ⌘N) opens in: state.agent_repo, turtwig unless changed here.
-              "type": "row", "id": "new-tile-head-row", "style": { "padding": [4, 6, 6, 10], "gap": 8, "align": "center" },
-              "children": [
-                { "type": "text", "id": "new-tile-heading", "props": { "text": "New tile" }, "style": { "font_size": 12, "font_weight": "semibold", "color": "@text_faint" } },
-                { "type": "box", "style": { "grow": 1 } },
-                { "type": "text", "props": { "text": "Open in" }, "style": { "font_size": 11.5, "color": "@text_faint" } },
-                {
-                  "type": "row", "style": { "padding": 2, "gap": 2, "radius": 8, "background": "@pill", "border": 1, "border_color": "@line" },
-                  "children": [
-                    {
-                      "for": "[\"turtwig\", \"redo\", \"lab\"]", "as": "r", "key": ".r",
-                      "id": "agent-repo-option", "type": "text", "props": { "text": "{{ .r }}" },
-                      "tooltip": "New agents and terminals open in {{ .settings.daemon.repos[.r].primary }}",
-                      "style": {
-                        "padding": [3, 10], "radius": 6, "font_size": 12, "font_weight": "semibold", "cursor": "pointer",
-                        "color": "{{ if (.state.agent_repo // \"turtwig\") == .r then \"@text\" else \"@text_muted\" end }}",
-                        "background": "{{ if (.state.agent_repo // \"turtwig\") == .r then \"@accent_tint\" else \"transparent\" end }}"
-                      },
-                      "on": { "click": { "do": "state.set", "key": "agent_repo", "value": "{{ .r }}" } }
-                    }
-                  ]
-                }
-              ]
-            },
+            { "type": "ProjectPicker", "id": "new-tile-head-row" },
             { "type": "scroll", "id": "new-tile-scroll", "props": { "scrollbar": "hover" }, "style": { "shrink": 1, "min_height": 0, "width": "full" }, "children": [
               { "type": "column", "style": { "gap": 2, "width": "full" }, "children": [
             {
-              "for": "[{id: \"agent\", icon: \"bot\", title: \"New agent\", sub: (\"A new agent in \" + .settings.daemon.repos[.state.agent_repo // \"turtwig\"].primary + \" on \" + (.settings.new_agent.name // \"Opus 5.5\"))}, {id: \"orchestrator\", icon: \"workflow\", title: (((.settings.jr.owner // .state.jr_owner // \"Jarron\") | tostring) + \" Jr\"), sub: (if (.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0 then \"Already open\" else \"Your full-time agent: keeps your agents moving, morning and week reports\" end), off: ((.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0)}, {id: \"terminal\", icon: \"square-terminal\", title: \"Terminal\", sub: (\"A shell in \" + .settings.daemon.repos[.state.agent_repo // \"turtwig\"].primary), do: \"tiles.new_terminal\"}, {id: \"notes\", icon: \"notebook-pen\", title: \"Notes\", sub: \"A checklist page\", do: \"notes.new\"}, {id: \"slack\", icon: \"hash\", title: \"Slack\", sub: (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then \"Already open\" else \"Latest messages from channels you pick\" end), off: (([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0)}, {id: \"shortcuts\", icon: \"keyboard\", title: \"Shortcuts\", sub: (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then \"Already open\" else \"Every Turtwig keyboard shortcut\" end), off: (([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0)}, {id: \"browser\", icon: \"globe\", title: \"Browser\", sub: (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then \"Already open\" else \"Web pages in a tile, with a tab per agent\" end), off: (([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0)}, {id: \"designer\", icon: \"palette\", title: \"Designer\", sub: (if .state.designer_open then \"Already open\" else \"Redesign the app live\" end), do: \"tiles.open_designer\", off: (.state.designer_open == true)}]",
+              "for": "[{id: \"agent\", icon: \"bot\", title: \"New agent\", sub: (\"A new agent in \" + .settings.daemon.local_projects[.state.agent_repo // \"turtwig\"].primary + \" on \" + (.settings.new_agent.name // \"Opus 5.5\"))}, {id: \"terminal\", icon: \"square-terminal\", title: \"Terminal\", sub: (\"A shell in \" + .settings.daemon.local_projects[.state.agent_repo // \"turtwig\"].primary), do: \"tiles.new_terminal\"}, {id: \"notes\", icon: \"notebook-pen\", title: \"Notes\", sub: \"A checklist page\", do: \"notes.new\"}, {id: \"slack\", icon: \"hash\", title: \"Slack\", sub: (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then \"Already open\" else \"Latest messages from channels you pick\" end), off: (([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0)}, {id: \"shortcuts\", icon: \"keyboard\", title: \"Shortcuts\", sub: (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then \"Already open\" else \"Every Turtwig keyboard shortcut\" end), off: (([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0)}, {id: \"browser\", icon: \"globe\", title: \"Browser\", sub: (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then \"Already open\" else \"Web pages in a tile, with a tab per agent\" end), off: (([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0)}, {id: \"designer\", icon: \"palette\", title: \"Designer\", sub: (if .state.designer_open then \"Already open\" else \"Redesign the app live\" end), do: \"tiles.open_designer\", off: (.state.designer_open == true)}]",
               "as": "o", "key": ".o.id",
               "id": "new-tile-option",
               "type": "row",
@@ -677,14 +781,13 @@
                 "height": 56, "padding": [0, 10], "gap": 12, "align": "center", "radius": 10, "cursor": "{{ if .o.off then \"default\" else \"pointer\" end }}",
                 "opacity": "{{ if .o.off then 0.45 else 1 end }}", "hover": { "background": "{{ if .o.off then \"transparent\" else \"@hover\" end }}" },
                 // The keyboard's choice while this empty cell is selected (↑↓ move it, ↩ opens it).
-                "background": "{{ if (((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\")) and (([\"agent\"] + (if ((.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0) then [] else [\"orchestrator\"] end) + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) == .o.id then \"@hover\" else \"transparent\" end }}"
+                "background": "{{ if (((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\")) and (([\"agent\"] + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) == .o.id then \"@hover\" else \"transparent\" end }}"
               },
               "on": { "click": { "do": "if", "cond": "{{ .o.off | not }}", "then": [
                 { "do": "state.set", "key": "new_tile_menu", "value": null },
                 // The tile this opens takes the selection ring and typing (scripts/tiles.rs adopt_new).
                 "tiles.adopt",
                 { "do": "if", "cond": "{{ .o.id == \"agent\" }}", "then": "tiles.new_agent" },
-                { "do": "if", "cond": "{{ .o.id == \"orchestrator\" }}", "then": "orchestrator.open" },
                 { "do": "if", "cond": "{{ .o.id == \"terminal\" }}", "then": "tiles.new_terminal" },
                 { "do": "if", "cond": "{{ .o.id == \"notes\" }}", "then": "notes.new" },
                 { "do": "if", "cond": "{{ .o.id == \"slack\" }}", "then": "slack.new_tile" },
@@ -1932,15 +2035,11 @@
     "placeholder": "Ask anything. @ files, $ skills, / commands",
     // @ for files and $ for skills, as T3 Code has them; / keeps commands and skills.
     "completion_triggers": ["/", "@", "$"],
-    // GitLab merge request links (and LGTM's) open the MR drawer instead of the browser (⌘-click still opens
-    // the browser). See scripts/mr_drawer.rs.
     "link_routes": [
       // Agent screenshots use absolute Mac paths. Open them in the same viewer as pasted images.
       { "match": "(?i)^(?:file://(?:localhost)?)?(?P<path>/[^/].*\\.(?:png|jpe?g|gif|webp))$", "do": "image.view" },
       // A source or text file by absolute path (optionally :line, :line:col or #L<line>) opens in the file drawer.
       { "match": "(?i)^(?:file://(?:localhost)?)?(?P<path>/[^?#]+?\\.(?:tsx?|mts|cts|jsx?|mjs|cjs|jsonc?|mdx?|rs|py|rb|go|java|kts?|swift|c|h|cc|cpp|hpp|css|scss|html?|vue|svelte|ya?ml|toml|sh|zsh|bash|sql|graphql|gql|txt|log|lock|xml|svg|plist|lua|php|ini|cfg|conf|env))(?::(?P<line>\\d+)(?::\\d+)?)?(?:#L(?P<line2>\\d+))?$", "do": "file.open" },
-      { "match": "^https://gitlab\\.com/(?P<project>[^?#]+?)/-/merge_requests/(?P<iid>\\d+)", "do": "mr.open" },
-      { "match": "^https://lgtm\\.redo\\.builders/mr/(?P<project_id>\\d+)/(?P<iid>\\d+)", "do": "mr.open" }
     ],
     "completion_sources": { "/": ["commands", "skills"], "@": ["files"], "$": ["skills"] },
     "skill_dirs": ["{worktree}/.claude/skills", "{worktree}/.claude/commands", "{worktree}/.agents/skills", "{worktree}/.codex/skills", "~/.claude/skills", "~/.claude/commands", "~/.agents/skills", "~/.codex/skills", "~/.codex/skills/.system"],
@@ -1983,19 +2082,28 @@
   "local": { "enabled": true, "daemon": "~/dev/turtwig/rust/target/release/agent-boxd" },
 
   "daemon": {
-    "hosts": { "mac": { "agent_box_dir": "~/dev/turtwig" } },
+    "hosts": { "mac": { "agent_box_dir": "~/dev/turtwig", "stacks": false, "foreign_sessions": false } },
     "registry_default_host": "mac",
+    "default_agent": "codex",
     "default_repo": "turtwig",
     "auto_approve_mcp": { "modes": [] },
-    "repos": {
-      "turtwig": { "primary": "~/dev/turtwig", "worktree_tool": null },
-      "lab": { "primary": "~/code/lab", "worktrees": "~/code/lab-{name}", "worktree_tool": null },
-      "redo": { "primary": "~/code/redo", "worktrees": "~/code/redo-{name}", "worktree_tool": null }
-    },
+    "repos": null,
+    "local_projects": { "turtwig": { "primary": "~/dev/turtwig" } },
+    "forge": "github",
+    "path_aliases": [],
     "foreign_tools": null
   },
 
   // New agents use the project chosen in New tile.
+  "commands": [
+    {"label": "Add project folders…", "do": "project.add_folder"},
+    {"label": "Open pull request", "if": ".selected.worktree.mr", "do": {"do": "open", "url": "{{ .selected.worktree.mr.url }}"}},
+    {"label": "New orchestrator chat in redo", "if": "false"},
+    {"label": "New feature chat in redo…", "if": "false"},
+    {"label": "Open merge request", "if": "false"},
+    {"label": "Move {{ .selected.move.scope }} to the cloud (the box)", "if": "false"},
+    {"label": "Move only this chat to the cloud (the box)", "if": "false"}
+  ],
   "keys": [
     // ⌘] / ⌘[ in a Notes checklist line (Apple Notes' indent keys): make it a sub-item of the line above,
     // or move it back out. (Tab itself never reaches settings: the app uses it to move focus.)
@@ -2101,9 +2209,9 @@
     { "key": "ctrl-alt-cmd-shift-up", "before_input": true, "do": { "do": "tiles.span", "dir": "down", "shrink": true, "w": "{{ .app.layout[\"main-area\"].w // 1200 }}", "wh": "{{ .app.window.height // 1000 }}" } },
     { "key": "ctrl-alt-cmd-shift-down", "before_input": true, "do": { "do": "tiles.span", "dir": "up", "shrink": true, "w": "{{ .app.layout[\"main-area\"].w // 1200 }}", "wh": "{{ .app.window.height // 1000 }}" } },
     // The New tile list in a selected empty cell: ↑↓ move through the options you can open, ↩ opens one.
-    { "key": "down", "before_input": true, "if": "(((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\"))", "do": { "do": "state.set", "key": "new_tile_hi", "value": "{{ (([\"agent\"] + (if ((.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0) then [] else [\"orchestrator\"] end) + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) as $cur | ([\"agent\"] + (if ((.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0) then [] else [\"orchestrator\"] end) + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | ($e | index($cur)) as $i | $e[[($i // -1) + 1, ($e | length) - 1] | min] }}" } },
-    { "key": "up", "before_input": true, "if": "(((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\"))", "do": { "do": "state.set", "key": "new_tile_hi", "value": "{{ (([\"agent\"] + (if ((.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0) then [] else [\"orchestrator\"] end) + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) as $cur | ([\"agent\"] + (if ((.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0) then [] else [\"orchestrator\"] end) + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | ($e | index($cur)) as $i | $e[[($i // 0) - 1, 0] | max] }}" } },
-    { "key": "enter", "before_input": true, "if": "(((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\"))", "do": { "do": "ui.click", "id": "{{ \"new-tile-option[empty-\" + (((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | ltrimstr(\"cell:\")) + \"][\" + (([\"agent\"] + (if ((.state.orchestrator_chat // \"\") as $o | [.chats[] | select(.id == $o and .open)] | length > 0) then [] else [\"orchestrator\"] end) + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) + \"]\" }}" } },
+    { "key": "down", "before_input": true, "if": "(((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\"))", "do": { "do": "state.set", "key": "new_tile_hi", "value": "{{ (([\"agent\"] + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) as $cur | ([\"agent\"] + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | ($e | index($cur)) as $i | $e[[($i // -1) + 1, ($e | length) - 1] | min] }}" } },
+    { "key": "up", "before_input": true, "if": "(((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\"))", "do": { "do": "state.set", "key": "new_tile_hi", "value": "{{ (([\"agent\"] + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) as $cur | ([\"agent\"] + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | ($e | index($cur)) as $i | $e[[($i // 0) - 1, 0] | max] }}" } },
+    { "key": "enter", "before_input": true, "if": "(((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | startswith(\"cell:\"))", "do": { "do": "ui.click", "id": "{{ \"new-tile-option[empty-\" + (((.state.tab_sel // {})[.state.tab_cur // \"work\"] // \"\") | ltrimstr(\"cell:\")) + \"][\" + (([\"agent\"] + [\"terminal\", \"notes\"] + (if ([(.state.term_tiles // [])[] | select(.kind == \"slack\")] | length) > 0 then [] else [\"slack\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"shortcuts\")] | length) > 0 then [] else [\"shortcuts\"] end) + (if ([(.state.term_tiles // [])[] | select(.kind == \"browser\")] | length) > 0 then [] else [\"browser\"] end) + (if .state.designer_open == true then [] else [\"designer\"] end)) as $e | (.state.new_tile_hi as $h | if ($e | index($h)) != null then $h else $e[0] end)) + \"]\" }}" } },
     // ⌃⇧↑/↓: scroll the selected tile's chat, slowly for a tap and faster the longer the key is held (not ⌃⌥:
     // Rectangle's window halves).
     { "key": "ctrl-shift-left", "before_input": true, "do": { "do": "tiles.toolbar", "dir": "left" } },
@@ -2148,23 +2256,6 @@
     { "key": "cmd-shift-n", "if": ".selected.worktree", "do": null },
   ],
 
-  // Redo agents (agents.redo.builders) shown in the sidebar: only these slugs, plus any agent whose last
-  // change was authored by someone matching author_match (case-insensitive). Right-click the section
-  // header to add one, a row to remove it; both edit this list.
-  "redo_agents": {
-    "include": ["developer-platform-lead", "devp-headless-gap-closer", "devp-public-api-contract-reviewer", "devp-sentinel"],
-    "exclude": [],
-    "author_match": "jarron"
-  },
-
-  // Datadog monitors pinned in the sidebar (scripts/datadog_monitors.rs). Add with the section's "+"
-  // (paste a monitor link), remove with right-click. Keys: ~/.config/datadog/keys.env.
-  "datadog": {
-    "site": "datadoghq.com",
-    "monitors": [],
-    "refresh_minutes": 5
-  },
-
   // Snappier motion: shorter glides and fades so the window feels immediate.
   "motion": {
     // Spinners and pulsing lines redraw at 30 / 10 fps instead of 60 / 20: with eight live tiles that
@@ -2208,6 +2299,14 @@
 
   // Keep the History list fresh so the sidebar's dropdown is ready when opened.
   "events": {
+    // Use a single action here. Event handler arrays append to the stock setup check.
+    "setup.check": { "do": { "do": "if", "cond": "{{ .state.setup_busy != \"check\" }}", "then": [
+      { "do": "state.set", "key": "setup_busy", "value": "check" },
+      { "do": "shell", "run": "{{ .settings.setup.command // (.settings.app.source_dir + \"/bin/setup\") }} check-personal", "timeout": 60, "then": [
+        { "do": "state.set", "key": "setup_facts", "value": "{{ (.output.stdout | fromjson)? // {} }}" },
+        { "do": "state.set", "key": "setup_busy", "value": null }
+      ] }
+    ] } },
     "host.connected": [{ "do": "history.load" }],
     "chat.removed": [{ "do": "history.load" }],
     // Typing with nothing focused goes into the selected tile's message box (not the app's last-shown chat,
@@ -2279,9 +2378,7 @@
     "follow_agent": true,
     "auto_open": true,
     "reserved_keys": [],
-    "dev_servers": {
-      "lab": { "match": "vite dev", "url": "http://localhost:{port}", "url_command": "mise exec -- bun -e 'import {DEV_HOSTS} from \"./infra/dev.ts\"; console.log(DEV_HOSTS.kernelOrigin)'" }
-    }
+    "dev_servers": {}
   },
   // The file drawer (FileDrawer, scripts/file_drawer.rs): its width, how many lines it draws at once, and the
   // height of one code line (the line mark and the scroll to a linked line use it).
@@ -3061,290 +3158,6 @@
       "after": "history-empty"
     },
 
-    // ── Redo agents (agents.redo.builders, via scripts/redo_agents.rs) ───────
-    {
-      "insert": {
-        "id": "redo-agents-label",
-        "type": "row",
-        "style": {
-          "height": 30, "padding": [14, 8, 2, 8], "gap": 6, "align": "center", "font_size": 12, "font_weight": "semibold", "color": "@text_faint",
-          "cursor": "pointer", "radius": 6, "hover": { "color": "@text" }
-        },
-        "tooltip": "{{ if (.state.sidebar_redo_agents_open != false) then \"Hide\" else \"Show\" end }} the Redo agents (agents.redo.builders){{ if .data.redo_agents.updated then \"\\nUpdated \" + ((.now - .data.redo_agents.updated) | floor | tostring) + \"s ago\" else \"\" end }}",
-        "on": { "click": { "do": "state.set", "key": "sidebar_redo_agents_open", "value": "{{ (.state.sidebar_redo_agents_open != false) | not }}" } },
-        "menu": [
-          { "label": "Add agent…", "icon": "plus", "do": [{ "do": "state.set", "key": "redo_agents_query", "value": "" }, { "do": "state.set", "key": "redo_agents_adding", "value": true }] },
-          { "separator": true },
-          { "label": "Refresh now", "icon": "refresh-cw", "do": "redo_agents.refresh" },
-          { "label": "Open agents.redo.builders", "icon": "external-link", "do": { "do": "open", "url": "https://agents.redo.builders/projects" } }
-        ],
-        "children": [
-          { "type": "icon", "props": { "name": "{{ if (.state.sidebar_redo_agents_open != false) then \"chevron-down\" else \"chevron-right\" end }}", "size": 12 } },
-          { "type": "text", "props": { "text": "Redo agents" } },
-          {
-            "if": ".data.redo_agents.ok and ([(.data.redo_agents.agents // [])[] | select(.shown) | .running] | add // 0) > 0",
-            "type": "text",
-            "props": { "text": "{{ [(.data.redo_agents.agents // [])[] | select(.shown) | .running] | add }} running" },
-            "style": { "font_size": 11, "padding": [1, 6], "radius": 8, "background": "@pill", "color": "@success" }
-          },
-          {
-            "if": ".data.redo_agents.ok and ([(.data.redo_agents.agents // [])[] | select(.shown) | .attention] | add // 0) > 0",
-            "type": "text",
-            "props": { "text": "{{ [(.data.redo_agents.agents // [])[] | select(.shown) | .attention] | add }} need you" },
-            "style": { "font_size": 11, "padding": [1, 6], "radius": 8, "background": "@pill", "color": "@warning" }
-          },
-          { "type": "spacer" },
-          { "if": ".data.redo_agents.loading", "type": "spinner", "props": { "size": "xsmall" } },
-          { "if": ".data.redo_agents.loading | not", "type": "IconButton", "id": "redo-agents-refresh", "props": { "icon": "refresh-cw", "size": 20, "icon_size": 12, "tooltip": "Refresh now (otherwise once a day)", "do": "redo_agents.refresh" } },
-          { "if": ".data.redo_agents.ok", "type": "IconButton", "id": "redo-agents-add", "props": { "icon": "plus", "size": 20, "icon_size": 13, "tooltip": "Add an agent to this list", "do": [{ "do": "state.set", "key": "redo_agents_query", "value": "" }, { "do": "state.toggle", "key": "redo_agents_adding", "default": false }] } }
-        ]
-      },
-      "after": "history-row"
-    },
-    // The picker: a search box and a scrolling list of every agent not yet in the list (ten rows tall).
-    {
-      "insert": {
-        "id": "redo-agents-picker",
-        "if": "(.state.sidebar_redo_agents_open != false) and .state.redo_agents_adding and .data.redo_agents.ok",
-        "type": "column",
-        "style": { "margin": [2, 4, 4, 4], "padding": 6, "gap": 4, "radius": 10, "border": 1, "border_color": "@line", "background": "@card" },
-        "animate": { "from": { "opacity": 0, "y": -4 }, "duration": 140 },
-        "children": [
-          {
-            "type": "row",
-            "style": { "gap": 6, "align": "center", "padding": [0, 4] },
-            "children": [
-              { "type": "icon", "props": { "name": "search", "size": 13, "color": "@text_faint" } },
-              { "id": "redo-agents-search", "type": "input", "props": { "state": "redo_agents_query", "placeholder": "Search agents by name, slug or author", "autofocus": true, "appearance": false }, "style": { "grow": 1, "font_size": 12.5 }, "on": { "key": { "escape": { "do": "state.set", "key": "redo_agents_adding", "value": false } } } },
-              { "type": "IconButton", "props": { "icon": "x", "size": 20, "icon_size": 12, "tooltip": "Close", "do": { "do": "state.set", "key": "redo_agents_adding", "value": false } } }
-            ]
-          },
-          { "type": "divider" },
-          {
-            "type": "scroll",
-            "props": { "scrollbar": "hover" },
-            "style": { "max_height": 320, "gap": 1 },
-            "children": [
-              {
-                "for": "((.state.redo_agents_query // \"\") | ascii_downcase) as $q | (.settings.redo_agents.include // []) as $inc | (.settings.redo_agents.exclude // []) as $exc | [(.data.redo_agents.agents // [])[] | select(.shown | not) | select($q == \"\" or ((.name + \" \" + .slug + \" \" + (.author // \"\")) | ascii_downcase | contains($q)))] | sort_by(.name)",
-                "as": "x", "key": ".x.id", "id": "redo-agents-pick",
-                "type": "row",
-                "style": { "height": 32, "padding": [0, 8], "gap": 8, "align": "center", "radius": 6, "cursor": "pointer", "hover": { "background": "@hover" } },
-                "tooltip": "Add {{ .x.name }}",
-                "on": { "click": { "do": "settings.set", "values": { "redo_agents.include": "{{ ((.settings.redo_agents.include // []) + [.x.slug]) | unique }}", "redo_agents.exclude": "{{ (.settings.redo_agents.exclude // []) - [.x.slug] }}" } } },
-                "children": [
-                  { "type": "icon", "props": { "name": "plus", "size": 12, "color": "@text_faint" } },
-                  { "type": "text", "props": { "text": "{{ .x.name }}" }, "style": { "font_size": 12.5, "truncate": true, "min_width": 0 } },
-                  { "type": "spacer" },
-                  { "type": "text", "props": { "text": "{{ .x.author // \"\" }}" }, "style": { "font_size": 11, "color": "@text_faint", "truncate": true, "max_width": 120 } }
-                ]
-              },
-              {
-                "if": "((.state.redo_agents_query // \"\") | ascii_downcase) as $q | ([(.data.redo_agents.agents // [])[] | select(.shown | not) | select($q == \"\" or ((.name + \" \" + .slug + \" \" + (.author // \"\")) | ascii_downcase | contains($q)))] | length) == 0",
-                "type": "text", "props": { "text": "No matches." }, "style": { "padding": [8, 10], "font_size": 12, "color": "@text_faint" }
-              }
-            ]
-          }
-        ]
-      },
-      "after": "redo-agents-label"
-    },
-    {
-      "insert": {
-        "id": "redo-agents-connect",
-        "if": "(.state.sidebar_redo_agents_open != false) and (.data.redo_agents.no_key // (.data.redo_agents == null))",
-        "type": "column",
-        "style": { "margin": [2, 4], "padding": [8, 10], "gap": 4, "radius": 8, "border": 1, "border_color": "@line", "cursor": "pointer", "hover": { "background": "@hover" } },
-        "tooltip": "Opens Integrations & API → API keys. Create a “Run agents” key, then save it with:\nmkdir -p ~/.config/redo-agents && pbpaste > ~/.config/redo-agents/api-key",
-        "on": { "click": { "do": "open", "url": "https://agents.redo.builders/integrations?tab=credentials" } },
-        "children": [
-          { "type": "row", "style": { "gap": 6, "align": "center" }, "children": [
-            { "type": "icon", "props": { "name": "key-round", "size": 13, "color": "@accent" } },
-            { "type": "text", "props": { "text": "Connect to Redo agents" }, "style": { "font_size": 13, "color": "@text" } }
-          ] },
-          { "type": "text", "props": { "text": "Create an API key, save it to ~/.config/redo-agents/api-key, and this list fills in." }, "style": { "font_size": 11.5, "color": "@text_faint" } }
-        ]
-      },
-      "after": "redo-agents-label"
-    },
-    {
-      "insert": {
-        "id": "redo-agents-error",
-        "if": "(.state.sidebar_redo_agents_open != false) and .data.redo_agents.error",
-        "type": "row",
-        "style": { "padding": [6, 10], "gap": 6, "align": "center", "font_size": 12, "color": "@danger" },
-        "tooltip": "{{ .data.redo_agents.error }}",
-        "children": [
-          { "type": "icon", "props": { "name": "triangle-alert", "size": 12, "color": "@danger" } },
-          { "type": "text", "props": { "text": "{{ if .data.redo_agents.error == \"unreachable\" then \"Can't reach agents.redo.builders (Tailscale on?)\" elif .data.redo_agents.error == \"unauthenticated\" then \"API key rejected or expired\" else \"Error: \" + .data.redo_agents.error end }}" }, "style": { "truncate": true, "min_width": 0 } }
-        ]
-      },
-      "after": "redo-agents-connect"
-    },
-    {
-      "insert": {
-        "id": "redo-agent-row",
-        "for": "if (.state.sidebar_redo_agents_open != false) and .data.redo_agents.ok then [.data.redo_agents.agents[] | select(.shown)] else [] end",
-        "as": "a", "key": ".a.id",
-        "type": "row",
-        "style": { "height": 44, "padding": [5, 10, 5, 8], "margin": [1, 0], "gap": 8, "align": "center", "radius": 8, "cursor": "pointer", "hover": { "background": "@hover" },
-                   "opacity": "{{ if .a.triggers_paused then 0.6 else 1 end }}" },
-        "tooltip": "{{ .a.name }} · {{ if .a.running > 0 then (.a.running | tostring) + \" running\" elif .a.attention > 0 then (.a.attention | tostring) + \" waiting on someone\" else \"idle\" end }}{{ if .a.triggers_paused then \" · triggers paused\" else \"\" end }}\n{{ .a.runs_7d }} run{{ if .a.runs_7d == 1 then \"\" else \"s\" end }} in the last 7 days. {{ if ((.a.works // []) | length) > 0 then \"Click to open its current work\" else \"Click to open the agent\" end }}; right-click for all its work.",
-        // A busy agent opens its current Work (running first, else the one waiting on someone); an idle one
-        // opens the agent's page.
-        // Click: chat with the agent in a tile (scripts/redo_chat.rs). A busy agent's tile shows its current
-        // Work (running first, else the one waiting on someone); an idle one opens a new conversation.
-        "on": { "click": { "do": "redo_chat.open", "slug": "{{ .a.slug }}", "name": "{{ .a.name }}", "agent_id": "{{ .a.id }}", "work": "{{ ((.a.works // []) | (map(select(.activity == \"running\")) + map(select(.activity != \"running\"))) | .[0].id) // \"\" }}" } },
-        "menu": [
-          { "label": "New conversation with {{ .a.name }}", "icon": "message-square-plus", "do": { "do": "redo_chat.open", "slug": "{{ .a.slug }}", "name": "{{ .a.name }}", "agent_id": "{{ .a.id }}" } },
-          { "label": "Open {{ .a.name }} in the browser", "icon": "external-link", "do": { "do": "open", "url": "{{ .a.url }}" } },
-          { "if": "(.a.works | length) > 0", "separator": true },
-          { "for": ".a.works", "as": "w", "label": "{{ if .w.activity == \"running\" then \"▶ \" elif .w.activity == \"needs_attention\" then \"? \" else \"… \" end }}{{ .w.title }}", "do": { "do": "redo_chat.open", "slug": "{{ .a.slug }}", "name": "{{ .a.name }}", "agent_id": "{{ .a.id }}", "work": "{{ .w.id }}" } },
-          { "separator": true },
-          {
-            "label": "Remove from my list",
-            "icon": "eye-off",
-            "do": { "do": "settings.set", "values": { "redo_agents.include": "{{ (.settings.redo_agents.include // []) - [.a.slug] }}", "redo_agents.exclude": "{{ if .a.mine then ((.settings.redo_agents.exclude // []) + [.a.slug] | unique) else (.settings.redo_agents.exclude // []) end }}" } }
-          }
-        ],
-        "children": [
-          { "if": ".a.running > 0", "type": "spinner", "props": { "size": "xsmall", "color": "@success" }, "style": { "width": 14 } },
-          { "if": ".a.running == 0 and .a.attention > 0", "type": "icon", "props": { "name": "bell", "size": 13, "color": "@warning" }, "style": { "width": 14 } },
-          { "if": ".a.running == 0 and .a.attention == 0", "type": "box", "style": { "width": 14, "align": "center", "justify": "center" }, "children": [
-            { "type": "box", "style": { "width": 7, "height": 7, "radius": 4, "background": "{{ if .a.triggers_paused then \"@line\" else \"@text_faint\" end }}" } }
-          ] },
-          {
-            "type": "column",
-            "style": { "grow": 1, "min_width": 0, "gap": 1 },
-            "children": [
-              { "type": "text", "props": { "text": "{{ .a.name }}" }, "style": { "font_size": 13.5, "truncate": true } },
-              {
-                "type": "text",
-                "props": { "text": "{{ if .a.running > 0 then (.a.works | map(select(.activity == \"running\")) | .[0].title) elif .a.attention > 0 then (.a.works | map(select(.activity != \"running\")) | .[0].title) elif .a.triggers_paused then \"Triggers paused\" elif .a.runs_7d > 0 then (.a.runs_7d | tostring) + \" run\" + (if .a.runs_7d == 1 then \"\" else \"s\" end) + \" this week\" else \"Idle\" end }}" },
-                "style": { "font_size": 11.5, "color": "{{ if .a.running > 0 then \"@success\" elif .a.attention > 0 then \"@warning\" else \"@text_faint\" end }}", "truncate": true }
-              }
-            ]
-          },
-          { "if": "(.a.running + .a.attention) > 1", "type": "text", "props": { "text": "{{ .a.running + .a.attention }}" }, "style": { "font_size": 11, "padding": [1, 6], "radius": 8, "background": "@pill", "color": "@text_muted", "shrink": 0 } },
-          {
-            "if": ".a.last_invoked",
-            "type": "text",
-            "props": { "text": "{{ (.now - .a.last_invoked) as $s | if $s < 60 then \"now\" elif $s < 3600 then (($s / 60) | floor | tostring) + \"m\" elif $s < 86400 then (($s / 3600) | floor | tostring) + \"h\" else (($s / 86400) | floor | tostring) + \"d\" end }}" },
-            "style": { "min_width": 22, "text_align": "right", "font_size": 12, "color": "@age", "shrink": 0 }
-          }
-        ]
-      },
-      "after": "redo-agents-error"
-    },
-    {
-      "insert": {
-        "id": "redo-agents-empty",
-        "if": "(.state.sidebar_redo_agents_open != false) and .data.redo_agents.ok and (([.data.redo_agents.agents[] | select(.shown)] | length) == 0)",
-        "type": "text",
-        "props": { "text": "{{ if (.data.redo_agents.agents | length) == 0 then \"No agents yet.\" else \"None picked yet. Right-click “Redo agents” → Add agent.\" end }}" },
-        "style": { "padding": [8, 10], "font_size": 12.5, "color": "@text_faint" }
-      },
-      "after": "redo-agent-row"
-    },
-
-    // ── Datadog monitors (scripts/datadog_monitors.rs) ───────────────────────
-    {
-      "insert": {
-        "id": "dd-label",
-        "type": "row",
-        "style": { "height": 30, "padding": [14, 8, 2, 8], "gap": 6, "align": "center", "font_size": 12, "font_weight": "semibold", "color": "@text_faint", "cursor": "pointer", "radius": 6, "hover": { "color": "@text" } },
-        "tooltip": "Datadog monitors{{ if .data.datadog.updated then \"\\nUpdated \" + (((.now - .data.datadog.updated) / 60) | floor | tostring) + \" min ago\" else \"\" end }}",
-        "on": { "click": { "do": "state.set", "key": "sidebar_dd_open", "value": "{{ .state.sidebar_dd_open == false }}" } },
-        "children": [
-          { "type": "icon", "props": { "name": "{{ if .state.sidebar_dd_open != false then \"chevron-down\" else \"chevron-right\" end }}", "size": 12 } },
-          { "type": "text", "props": { "text": "Monitors" } },
-          {
-            "if": "([(.data.datadog.monitors // [])[] | select(.state == \"Alert\")] | length) > 0",
-            "type": "text",
-            "props": { "text": "{{ [(.data.datadog.monitors // [])[] | select(.state == \"Alert\")] | length }} alerting" },
-            "style": { "font_size": 11, "padding": [1, 6], "radius": 8, "background": "@pill", "color": "@danger" }
-          },
-          { "type": "spacer" },
-          { "if": ".data.datadog.loading", "type": "spinner", "props": { "size": "xsmall" } },
-          { "if": ".data.datadog.loading | not", "type": "IconButton", "id": "dd-refresh", "props": { "icon": "refresh-cw", "size": 20, "icon_size": 12, "tooltip": "Refresh now", "do": "datadog.refresh" } },
-          { "type": "IconButton", "id": "dd-add", "props": { "icon": "plus", "size": 20, "icon_size": 13, "tooltip": "Add a monitor (paste its Datadog link)", "do": { "do": "prompt", "title": "Add a Datadog monitor", "placeholder": "https://app.datadoghq.com/monitors/123456 or 123456", "then": { "do": "datadog.add", "text": "{{ .input }}" } } } }
-        ]
-      },
-      "after": "redo-agents-empty"
-    },
-    {
-      "insert": {
-        "id": "dd-connect",
-        "if": ".state.sidebar_dd_open != false and .data.datadog.no_key",
-        "type": "column",
-        "style": { "margin": [2, 4], "padding": [8, 10], "gap": 4, "radius": 8, "border": 1, "border_color": "@line", "cursor": "pointer", "hover": { "background": "@hover" } },
-        "tooltip": "Opens Datadog's Application Keys page. Save both keys in ~/.config/datadog/keys.env as DD_API_KEY=… and DD_APP_KEY=…",
-        "on": { "click": { "do": "open", "url": "https://app.{{ .settings.datadog.site // \"datadoghq.com\" }}/organization-settings/application-keys" } },
-        "children": [
-          { "type": "row", "style": { "gap": 6, "align": "center" }, "children": [
-            { "type": "icon", "props": { "name": "key-round", "size": 13, "color": "@accent" } },
-            { "type": "text", "props": { "text": "Connect Datadog for live states" }, "style": { "font_size": 13, "color": "@text" } }
-          ] },
-          { "type": "text", "props": { "text": "Links work now; states need an API and an application key." }, "style": { "font_size": 11.5, "color": "@text_faint" } }
-        ]
-      },
-      "after": "dd-label"
-    },
-    {
-      "insert": {
-        "id": "dd-error",
-        "if": ".state.sidebar_dd_open != false and .data.datadog.error",
-        "type": "row",
-        "style": { "padding": [4, 10], "gap": 6, "align": "center", "font_size": 12, "color": "@danger" },
-        "children": [
-          { "type": "icon", "props": { "name": "triangle-alert", "size": 12, "color": "@danger" } },
-          { "type": "text", "props": { "text": "{{ if .data.datadog.error == \"unreachable\" then \"Can't reach Datadog\" else .data.datadog.error end }}" }, "style": { "truncate": true, "min_width": 0 } }
-        ]
-      },
-      "after": "dd-connect"
-    },
-    {
-      "insert": {
-        "id": "dd-row",
-        "for": "if .state.sidebar_dd_open != false then (.data.datadog.monitors // []) else [] end",
-        "as": "m", "key": ".m.id",
-        "type": "row",
-        "style": { "height": 34, "padding": [0, 10, 0, 8], "margin": [1, 0], "gap": 8, "align": "center", "radius": 8, "cursor": "pointer", "hover": { "background": "@hover" } },
-        "tooltip": "{{ .m.name }}\n{{ .m.state }} · click to open in Datadog",
-        "on": { "click": { "do": "open", "url": "{{ .m.url }}" } },
-        "menu": [
-          { "label": "Open in Datadog", "icon": "external-link", "do": { "do": "open", "url": "{{ .m.url }}" } },
-          { "label": "Copy link", "icon": "link", "do": { "do": "clipboard.copy", "text": "{{ .m.url }}" } },
-          { "separator": true },
-          { "label": "Remove from sidebar", "icon": "x", "danger": true, "do": { "do": "datadog.remove", "id": "{{ .m.id }}" } }
-        ],
-        "children": [
-          {
-            "type": "icon",
-            "props": {
-              "name": "{{ if .m.state == \"OK\" then \"circle-check\" elif .m.state == \"Alert\" then \"circle-alert\" elif .m.state == \"Warn\" then \"triangle-alert\" elif .m.state == \"No Data\" then \"circle-dashed\" elif .m.state == \"Ignored\" then \"circle-minus\" else \"circle-help\" end }}",
-              "size": 14,
-              "color": "{{ if .m.state == \"OK\" then \"@success\" elif .m.state == \"Alert\" then \"@danger\" elif .m.state == \"Warn\" then \"@warning\" else \"@text_faint\" end }}"
-            },
-            "style": { "width": 14, "shrink": 0 }
-          },
-          { "type": "text", "props": { "text": "{{ .m.name }}" }, "style": { "grow": 1, "min_width": 0, "font_size": 13, "truncate": true } },
-          { "type": "text", "props": { "text": "{{ if .m.state == \"Unknown\" then \"\" else .m.state end }}" }, "style": { "font_size": 11.5, "shrink": 0, "color": "{{ if .m.state == \"OK\" then \"@success\" elif .m.state == \"Alert\" then \"@danger\" elif .m.state == \"Warn\" then \"@warning\" else \"@text_faint\" end }}" } }
-        ]
-      },
-      "after": "dd-error"
-    },
-    {
-      "insert": {
-        "id": "dd-empty",
-        "if": ".state.sidebar_dd_open != false and ((.settings.datadog.monitors // []) | length) == 0",
-        "type": "text",
-        "props": { "text": "No monitors yet. Click + and paste a monitor link." },
-        "style": { "padding": [6, 10], "font_size": 12.5, "color": "@text_faint" }
-      },
-      "after": "dd-row"
-    },
-
     // ── T3-style rail: pinned and active agents from the top as plain rows; Working and Settled shelves pinned
     // to the bottom above the footer (the shelves scroll on their own when a shelf is long).
     { "id": "sb-pinned-head", "set": { "if": ".app.drag.kind == \"sbagent\"" } },
@@ -3358,7 +3171,7 @@
         // The repo new agents and terminals open in (state.agent_repo); a click cycles projects.
         { "type": "box", "id": "sb-repo-badge", "style": { "height": 18, "padding": [0, 5], "radius": 4, "background": "@pill", "align": "center", "justify": "center", "cursor": "pointer", "hover": { "background": "@pill_hover" } },
           "tooltip": "New agents and terminals open in {{ .state.agent_repo // \"turtwig\" }} · click to switch",
-          "on": { "click": { "do": "state.set", "key": "agent_repo", "value": "{{ if (.state.agent_repo // \"turtwig\") == \"lab\" then \"redo\" elif .state.agent_repo == \"redo\" then \"turtwig\" else \"lab\" end }}" } },
+          "on": { "click": { "do": "state.set", "key": "agent_repo", "value": "{{ .state.agent_repo as $r | (.settings.daemon.local_projects | keys) as $keys | $keys[(((($keys | index($r)) // -1) + 1) % ($keys | length))] }}" } },
           "children": [{ "type": "text", "props": { "text": "{{ (.state.agent_repo // \"turtwig\") | ascii_upcase | .[0:2] }}" }, "style": { "font_size": 10, "font_weight": "bold", "color": "@text_muted" } }] },
         { "type": "IconButton", "id": "agents-new", "props": { "icon": "square-pen", "size": 26, "icon_size": 16, "tooltip": "New agent in {{ .state.agent_repo // \"turtwig\" }}  ⌘N", "do": "tiles.new_agent" } }
       ] } },
@@ -3374,18 +3187,6 @@
     { "id": "history-search-row", "move": { "into": "sb-shelves", "at": 4 } },
     { "id": "history-row", "move": { "into": "sb-shelves", "at": 5 } },
 
-    // The Redo agents and Monitors lists are gone from the rail (the shelves replace them).
-    { "id": "redo-agents-label", "set": { "if": "false" } },
-    { "id": "redo-agents-picker", "set": { "if": "false" } },
-    { "id": "redo-agents-connect", "set": { "if": "false" } },
-    { "id": "redo-agents-error", "set": { "if": "false" } },
-    { "id": "redo-agents-empty", "set": { "if": "false" } },
-    { "id": "dd-label", "set": { "if": "false" } },
-    { "id": "dd-connect", "set": { "if": "false" } },
-    { "id": "dd-error", "set": { "if": "false" } },
-    { "id": "dd-empty", "set": { "if": "false" } },
-    { "id": "redo-agent-row", "set": { "for": "[]" } },
-    { "id": "dd-row", "set": { "for": "[]" } },
     { "id": "sb-active-empty", "set": { "if": "false" } },
     { "id": "agents-empty", "set": { "if": "false" } }
   ],

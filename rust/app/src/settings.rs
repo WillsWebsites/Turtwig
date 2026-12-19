@@ -309,6 +309,44 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn personal_setup_resolves_project_and_model_choices() {
+        use crate::ui::expr::{to_val, Exprs};
+        let mut local: serde_json::Value = serde_json_lenient::from_str(include_str!("../../../user-settings/settings.jsonc")).unwrap();
+        local["daemon"]["local_projects"]["studio"] = json!({"primary":"/tmp/My Studio"});
+        let e = Exprs::default();
+        let ctx = to_val(&json!({"settings":local,"state":{"agent_repo":"studio"},"value":"claude-sonnet-5-5"}));
+        let picker = &local["components"]["ProjectPicker"]["children"][1];
+        assert_eq!(e.resolve(&picker["props"]["options"], &ctx), json!(["studio", "turtwig"]));
+        assert_eq!(e.resolve(&picker["tooltip"], &ctx), "/tmp/My Studio");
+        let model = &local["components"]["SetupBackup"]["children"][1];
+        let options = e.resolve(&model["props"]["options"], &ctx);
+        assert!(options.as_array().unwrap().iter().any(|o| o["label"] == "Claude Code · Sonnet 5.5"));
+        let change = e.resolve_action(&model["on"]["change"], &ctx);
+        assert_eq!(change["values"]["new_agent"], json!({"agent":"claude","model":"claude-sonnet-5-5","name":"Sonnet 5.5"}));
+        assert_eq!(change["values"]["daemon.default_agent"], "claude");
+        assert!(e.errors.borrow().is_empty());
+    }
+
+    #[test]
+    fn local_setup_replaces_the_workspace_checks() {
+        let mut base: serde_json::Value = serde_json_lenient::from_str(include_str!("../default-settings.jsonc")).unwrap();
+        let local = serde_json_lenient::from_str(include_str!("../../../user-settings/settings.jsonc")).unwrap();
+        super::merge(&mut base, local, "");
+        let ops = base["patch"].take();
+        let warnings = crate::ui::patch::apply(&mut base, ops.as_array().unwrap());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let check = &base["events"]["setup.check"]["do"];
+        assert_eq!(check["then"][1]["run"].as_str().unwrap().split_whitespace().last(), Some("check-personal"));
+        assert!(base["daemon"]["repos"].is_null());
+        assert_eq!(base["setup"]["tools"].as_array().unwrap().len(), 3);
+        for command in base["commands"].as_array().unwrap() {
+            if command["label"].as_str().unwrap_or("").contains(" in redo") {
+                assert_eq!(command["if"], "false");
+            }
+        }
+    }
+
+    #[test]
     fn keys_merge_by_key_and_if_and_events_add_handler_lists() {
         let mut base = json!({
             "keys": [{"key": "cmd-k", "do": "a"}, {"key": "cmd-w", "if": ".x", "do": "b"}],

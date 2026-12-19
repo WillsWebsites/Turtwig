@@ -7,6 +7,9 @@ use agent_box_protocol::Call;
 use gpui_kit::*;
 use serde_json::{json, Value};
 
+#[path = "projects.rs"]
+mod projects;
+
 pub const ACTIONS: &[(&str, &str)] = &[
     ("state.set", "{key, value}: set a state value (value may be any JSON or a template)"),
     ("state.toggle", "{key, default?}: flip a boolean state value (default: its value when unset)"),
@@ -73,6 +76,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("transcript.load_earlier", "{chat?}: load `chat.transcript_page` more of a long chat's older messages (scrolling to the top does this too)"),
     ("worktree.rename_branch", "{path, branch?}: rename the worktree's git branch (asks when branch is missing)"),
     ("worktree.new", "{repo?, host?, branch?, base?, name?, select?, then?}: a worktree on that branch, checked out if it exists, else new from origin/<base> (default the repo's default branch) in a folder named name (asks when branch is missing); repo / host default to `worktree.default_repo` / `worktree.default_host` (else `app.default_host`); select (default `worktree.select`) shows it; `then` runs with its `.path`"),
+    ("project.add_folder", "Choose one or more local folders for the project picker on this Mac."),
+    ("project.forget_folder", "{repo}: forget a local project without modifying the folder or its chats"),
     ("project.settings", "{repo}: edit the project's name, badge letter and color (saved in state as project_name:REPO, project_letter:REPO, project_hue:REPO)"),
     ("project.open_remote", "{path}: open the repo's origin (GitLab, GitHub) in the browser, at `project.remote_url_template` ({host}, {path})"),
     ("project.unhide", "{repo}: show the project's hidden worktrees again (hidden ones have state hidden:PATH)"),
@@ -959,7 +964,10 @@ impl Workspace {
                 }
             }
             "worktree.new" => {
-                let repo = s("repo").unwrap_or_else(|| self.settings.text_at("worktree.default_repo", "redo"));
+                let repo = s("repo").or_else(|| {
+                    let key = self.state.get("agent_repo")?.as_str()?;
+                    self.settings.get("daemon.local_projects")?.get(key).map(|_|key.to_owned())
+                }).unwrap_or_else(|| self.settings.text_at("worktree.default_repo", "redo"));
                 let host = s("host").or_else(|| self.settings.get("worktree.default_host").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| self.default_host());
                 let select = a.get("select").and_then(Value::as_bool).or_else(|| self.settings.get("worktree.select").and_then(Value::as_bool)).unwrap_or(true);
                 let then = a.get("then").cloned();
@@ -1400,6 +1408,10 @@ impl Workspace {
                     let _ = std::fs::write(crate::settings::path(), text);
                     self.reload_settings(cx);
                 }
+            }
+            "project.add_folder" => self.choose_projects(window, cx),
+            "project.forget_folder" => {
+                if let Some(repo) = s("repo") { self.edit_projects(vec![], Some(&repo), window, cx); }
             }
             "settings.set" => {
                 // {key, value} or {values: {key: value, ...}}; keys are dotted paths or lists of keys.

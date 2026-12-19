@@ -6,9 +6,9 @@
 # frequent callers, while the CLI answers from its own session. No prompt is sent, so it uses no tokens.
 # Writes the `rate_limits` object (five_hour, seven_day, limits[]...) to ~/.claude/oauth-usage-cache.json,
 # the file Turtwig's claude_oauth plan reads. Exits non-zero, leaving the old file, if anything fails.
-import json, os, select, subprocess, sys, time
+import json, os, select, shutil, subprocess, sys, time
 
-CLAUDE = os.path.expanduser(os.environ.get("CLAUDE_BIN", "~/.local/bin/claude"))
+CLAUDE = os.path.expanduser(os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "~/.local/bin/claude")
 OUT = os.path.expanduser("~/.claude/oauth-usage-cache.json")
 args = [CLAUDE, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "user"]

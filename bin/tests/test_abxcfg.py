@@ -36,6 +36,17 @@ class Config(unittest.TestCase):
         os.environ["AGENT_BOX_OPTIONS"] = json.dumps(o)
 
 
+class PersonalProjects(Config):
+    def test_local_projects_replace_work_defaults(self):
+        self.opts(local_projects={"app": {"primary": "~/Personal/My App"}, "redo": {"primary": "~/Personal/redo"}},
+                  default_repo="app", repos={"lab": {"primary": "~/Work/lab"}})
+        self.assertEqual(set(abxcfg.repos()), {"app", "redo"})
+        self.assertEqual(abxcfg.default_repo(), "app")
+        self.assertEqual(abxcfg.repo_of(Path.home() / "Personal/My App"), "app")
+        self.assertIsNone(abxcfg.worktree_tool("redo"))
+        self.assertNotIn("forge_project", abxcfg.repos()["redo"])
+
+
 class HostIdentity(Config):
     def test_coder_env_is_the_box_and_anything_else_the_mac(self):
         os.environ["CODER_AGENT_URL"] = "https://coder"

@@ -12,7 +12,14 @@
 use std::collections::BTreeMap;
 
 fn project_folder(repo: &str) -> String {
-    ab::context()["settings"]["daemon"]["repos"][repo]["primary"].as_str()
+    let ctx = ab::context();
+    let daemon = &ctx["settings"]["daemon"];
+    let local = &daemon["local_projects"];
+    if local.is_object() {
+        return local[repo]["primary"].as_str().or_else(|| local["turtwig"]["primary"].as_str())
+            .unwrap_or("~/dev/turtwig").to_owned();
+    }
+    daemon["repos"][repo]["primary"].as_str()
         .map(str::to_owned).unwrap_or_else(|| format!("~/code/{repo}"))
 }
 
@@ -1041,16 +1048,16 @@ fn init() {
         let picked = ctx["state"]["agent_repo"].as_str().unwrap_or("turtwig").to_string();
         let repo = args["repo"].as_str().unwrap_or(&picked);
         let fallback = args["dir"].as_str().map(|d| d.to_string()).unwrap_or_else(|| project_folder(&repo));
-        // The redo monorepo's primary checkout (~/code/redo).
-        let wts = ctx["worktrees"].as_array().cloned().unwrap_or_default();
-        let path_of = |w: &Value| w["path"].as_str().map(|s| s.to_string());
-        let dir = wts
-            .iter()
-            .find(|w| w["repo"].as_str() == Some(repo) && w["is_primary"].as_bool() == Some(true))
-            .and_then(path_of)
-            // Not listed yet (no chat has run there): the checkout itself. New agents are plain redo
-            // agents; only the orchestrator ("<Name> Jr") lives in ~/dev/william-jr.
-            .unwrap_or(fallback);
+        // A local folder choice is authoritative even if an earlier checkout
+        // with the same name is still in the worktree cache.
+        let dir = if ctx["settings"]["daemon"]["local_projects"].is_object() {
+            fallback
+        } else {
+            ctx["worktrees"].as_array().into_iter().flatten()
+                .find(|w| w["repo"].as_str() == Some(repo) && w["is_primary"].as_bool() == Some(true))
+                .and_then(|w| w["path"].as_str().map(str::to_owned))
+                .unwrap_or(fallback)
+        };
         mark_pending("Starting agent…");
         // settings new_agent {agent, model}: GPT-6.3 Astra unless changed there.
         let na = &ctx["settings"]["new_agent"];
