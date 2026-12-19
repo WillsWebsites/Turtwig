@@ -121,19 +121,22 @@ fn files(root: &Path, skip: &[String], max: usize, out: &mut Vec<Entry>) {
 `chat.slash_commands`), skills (the folders in `chat.skill_dirs`; `{worktree}` is the worktree, and a box
 worktree reads this Mac's checkout of the repo) and files. */
 pub fn entries(settings: &crate::settings::Settings, trigger: &str, worktree: Option<&str>, local_repo: Option<&str>) -> Vec<Entry> {
+    entries_for_chat(&settings.chat, trigger, worktree, local_repo)
+}
+
+pub fn entries_for_chat(chat: &Value, trigger: &str, worktree: Option<&str>, local_repo: Option<&str>) -> Vec<Entry> {
     let key = format!("{trigger}|{}|{}", worktree.unwrap_or(""), local_repo.unwrap_or(""));
-    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).filter(|(t, _)| t.elapsed().as_secs_f64() < settings.chat.get("completion_cache_secs").and_then(Value::as_f64).unwrap_or(20.)).map(|(_, e)| e.clone())) {
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).filter(|(t, _)| t.elapsed().as_secs_f64() < chat.get("completion_cache_secs").and_then(Value::as_f64).unwrap_or(20.)).map(|(_, e)| e.clone())) {
         return hit;
     }
-    let want = sources(settings.chat.get("completion_sources"), trigger);
-    let skip: Vec<String> = settings
-        .chat
+    let want = sources(chat.get("completion_sources"), trigger);
+    let skip: Vec<String> = chat
         .get("completion_skip_prefixes")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_else(|| vec!["_".into(), ".".into()]);
     let mut out: Vec<Entry> = vec![];
-    let commands = if want.iter().any(|w| w == "commands") { settings.chat.get("slash_commands").and_then(Value::as_array) } else { None };
+    let commands = if want.iter().any(|w| w == "commands") { chat.get("slash_commands").and_then(Value::as_array) } else { None };
     for c in commands.into_iter().flatten() {
         if let Some(name) = c.get("name").and_then(Value::as_str) {
             out.push(Entry {
@@ -146,7 +149,7 @@ pub fn entries(settings: &crate::settings::Settings, trigger: &str, worktree: Op
     }
     let base = local_repo.or(worktree).unwrap_or("");
     let dirs: Vec<(String, String, String)> = if want.iter().any(|w| w == "skills") {
-        settings.chat.get("skill_dirs").and_then(Value::as_array).map(|a| a.iter().filter_map(dir_spec).collect()).unwrap_or_default()
+        chat.get("skill_dirs").and_then(Value::as_array).map(|a| a.iter().filter_map(dir_spec).collect()).unwrap_or_default()
     } else {
         vec![]
     };
@@ -158,11 +161,36 @@ pub fn entries(settings: &crate::settings::Settings, trigger: &str, worktree: Op
         scan(&path, &kind, &source, &skip, &mut out);
     }
     if want.iter().any(|w| w == "files") && !base.is_empty() {
-        let max = settings.chat.get("completion_files_max").and_then(Value::as_u64).unwrap_or(5000) as usize;
+        let max = chat.get("completion_files_max").and_then(Value::as_u64).unwrap_or(5000) as usize;
         files(Path::new(&crate::script::expand(base)), &skip, max, &mut out);
     }
     CACHE.with(|c| c.borrow_mut().insert(key, (Instant::now(), out.clone())));
     out
+}
+
+// This cache is owned by the UI thread; its contents are populated by a background scan.
+thread_local! {
+    static SLASH_COLORS: std::cell::RefCell<HashMap<String, (Option<Instant>, Vec<Entry>, bool)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+pub fn slash_colors(key: &str, ttl: f64) -> (Vec<Entry>, bool) {
+    SLASH_COLORS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let (at, entries, pending) = cache.entry(key.to_string()).or_insert_with(|| (None, Vec::new(), false));
+        let refresh = !*pending && at.is_none_or(|at| at.elapsed().as_secs_f64() >= ttl);
+        if refresh { *pending = true; }
+        (entries.clone(), refresh)
+    })
+}
+
+pub fn set_slash_colors(key: String, entries: Vec<Entry>) {
+    SLASH_COLORS.with(|cache| { cache.borrow_mut().insert(key, (Some(Instant::now()), entries, false)); });
+}
+
+/** A slash reference is colored only when its complete name is an available command or skill. */
+pub fn known_slash(word: &str, entries: &[Entry]) -> bool {
+    let Some(name) = word.strip_prefix('/') else { return false };
+    !name.is_empty() && entries.iter().any(|e| matches!(e.kind.as_str(), "skill" | "command") && e.name == name)
 }
 
 /** The trigger word being typed at the end of `text`: ("/", "ship") for "please /ship". */
@@ -240,6 +268,16 @@ mod tests {
         let names = |v: Vec<super::Entry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
         assert_eq!(names(super::filter(&all, "review", 10, "")), ["review", "prereview", "loop"]);
         assert_eq!(names(super::filter(&all, "rv", 10, "fuzzy")), ["rv-tools", "review", "prereview"]);
+    }
+
+    #[test]
+    fn slash_highlighting_requires_an_exact_known_name() {
+        let entries = vec![entry("real-skill", ""), super::Entry { name: "help".into(), description: String::new(), kind: "command".into(), source: "built-in".into() }, super::Entry { name: "file.ts".into(), description: String::new(), kind: "file".into(), source: "project".into() }];
+        assert!(super::known_slash("/real-skill", &entries));
+        assert!(super::known_slash("/help", &entries));
+        for word in ["/missing", "/real", "/real-skill-extra", "/file.ts", "/", "real-skill"] {
+            assert!(!super::known_slash(word, &entries), "{word}");
+        }
     }
 
     #[test]

@@ -427,6 +427,9 @@ pub struct Chat {
     /** The agent's own session id when it picks one (Codex); usage is filed under it. */
     #[serde(default)]
     pub session: Option<String>,
+    /** Only changes on an explicit /clear. Model switches keep the conversation. */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_generation: Option<String>,
     /** The rest of its registry entry. */
     #[serde(default)]
     pub repo: Option<String>,

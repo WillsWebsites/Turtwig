@@ -31,6 +31,36 @@ codex = load('codex-sdk')
 
 
 class ContextAndTools(unittest.TestCase):
+    def test_browser_tools_see_only_their_own_chats_tabs(self):
+        import turtwig_browser as tb
+        context = {'state': {'browser_tabs': [{'id': 'b1', 'chat': 'A', 'url': 'http://x'}, {'id': 'b2', 'chat': 'B'}, {'id': 'b3'}]},
+                   'browser': {'tabs': {'b1': {'title': 'One', 'url': 'http://x/', 'target': 'T1', 'loading': False, 'shown': False}}}}
+        self.assertEqual([t['tab'] for t in tb.Browser.tabs_in(context, 'A')], ['b1'])
+        self.assertEqual(tb.Browser.tabs_in(context, 'A')[0]['target'], 'T1')
+        self.assertEqual(tb.Browser.tabs_in(context, 'C'), [])
+
+    def test_websocket_frames_round_trip(self):
+        import turtwig_browser as tb
+        for size in (5, 300, 70000):
+            text = 'x' * size
+            frame = tb.encode_frame(text)
+            data = iter([frame[i:i + 1] for i in range(len(frame))])
+            fin, opcode, payload = tb.read_frame(lambda n: b''.join(next(data) for _ in range(n)))
+            self.assertEqual((fin, opcode, payload.decode()), (True, 1, text))
+
+    def test_computer_use_approval_is_answered_in_full_access_modes_only(self):
+        self.assertTrue(codex.auto_approves_mcp('cua_repl', 'auto'))
+        self.assertTrue(codex.auto_approves_mcp('CUA_REPL', 'bypassPermissions'))
+        self.assertFalse(codex.auto_approves_mcp('cua_repl', 'default'))
+        self.assertFalse(codex.auto_approves_mcp('cua_repl', 'manual'))
+        self.assertTrue(codex.auto_approves_mcp('turtwig', 'auto'))
+        self.assertFalse(codex.auto_approves_mcp('github', 'auto'))
+        self.assertFalse(codex.auto_approves_mcp(None, 'auto'))
+        custom = {'modes': ['default'], 'servers': ['github']}
+        self.assertTrue(codex.auto_approves_mcp('github', 'default', custom))
+        self.assertFalse(codex.auto_approves_mcp('cua_repl', 'default', custom))
+        self.assertFalse(codex.auto_approves_mcp('cua_repl', 'auto', {'modes': [], 'servers': ['cua_repl']}))
+
     def test_role_and_tools_follow_the_workspace_and_preserve_existing_instructions(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {'AGENT_BOX_HOME': temporary, 'AGENT_BOX_SETTINGS_DIR': temporary + '/settings'}):
             folder = Path(temporary) / 'state/registry/chats'
@@ -53,6 +83,31 @@ class ContextAndTools(unittest.TestCase):
                 server.call('turtwig_settings_set', {'key': 'theme.accent', 'value': 'red'})
             with self.assertRaises(ValueError):
                 agent_runtime.chat_record('../another-chat')
+
+    def test_companion_updates_scoped_deduplicated_and_manual(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'AGENT_BOX_HOME': home}):
+            server = mcp.Server('mine')
+            other = mcp.Server('other')
+            d = Path(home) / 'cache/companion-updates'
+            d.mkdir(parents=True)
+            board = {'peers':[{'name':'peer','state':'idle','task':'test','progress':'done','edits':['file']}],
+                     'published_at':mcp.time.time()}
+            path = d / 'mine.json'
+            path.write_text(json.dumps(board))
+            self.assertEqual(other.call('turtwig_companions',{}), {'peers':[]})
+            with self.assertRaises(ValueError):
+                server.call('turtwig_companions',{'chat_id':'other'})
+            self.assertEqual(server.companions(True)[0]['update'],'done')
+            server.peer_next = server.peer_last = 0
+            self.assertIsNone(server.companions(True))
+            board.update(manual=True, published_at=mcp.time.time()+1)
+            path.write_text(json.dumps(board))
+            server.peer_next = 0
+            server.peer_last = mcp.time.monotonic()
+            self.assertEqual(server.companions(True)[0]['update'],'done')
+            self.assertEqual(server.call('turtwig_companions',{}),board)
+            path.unlink()
+            self.assertEqual(server.call('turtwig_companions',{}),{'peers':[]})
 
     def test_stdio_mcp_lists_real_schemas_and_rejects_cross_conversation_arguments(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -96,6 +151,100 @@ class CodexProtocol(unittest.TestCase):
         self.assertFalse(adapter.approvals)
         with self.assertRaises(ValueError):
             codex.permission_settings('plan')
+
+    def test_a_failed_turn_is_recorded_in_the_session_file_with_a_login_hint(self):
+        adapter, output = self.adapter()
+        with tempfile.TemporaryDirectory() as temporary:
+            adapter.transcript = os.path.join(temporary, 'rollout.jsonl')
+            Path(adapter.transcript).write_text('{"type":"session_meta"}\n')
+            adapter.on_event('turn/started', {'threadId': 'parent-thread', 'turn': {'id': 'turn-1'}})
+            adapter.on_event('error', {'threadId': 'parent-thread', 'willRetry': True, 'error': {'message': 'reconnecting'}})
+            adapter.on_event('error', {'threadId': 'parent-thread', 'willRetry': False,
+                                       'error': {'message': 'unexpected status 401 Unauthorized: invalidated oauth token'}})
+            adapter.on_event('turn/completed', {'threadId': 'parent-thread', 'turn': {'id': 'turn-1', 'status': 'completed'}})
+            lines = Path(adapter.transcript).read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            recorded = json.loads(lines[1])
+            self.assertEqual(recorded['payload']['type'], 'error')
+            self.assertIn('codex login', recorded['payload']['message'])
+            self.assertTrue(output[-1]['is_error'])
+            adapter.on_event('turn/started', {'threadId': 'parent-thread', 'turn': {'id': 'turn-2'}})
+            adapter.on_event('turn/completed', {'threadId': 'parent-thread', 'turn': {'id': 'turn-2', 'status': 'completed'}})
+            self.assertEqual(len(Path(adapter.transcript).read_text().splitlines()), 2)
+            self.assertFalse(output[-1]['is_error'])
+
+    def test_retries_past_the_budget_stop_the_turn_and_record_why(self):
+        adapter, output = self.adapter()
+        calls = []
+        adapter.rpc = lambda method, params, timeout=45: calls.append(method) or {}
+        with patch.object(codex, 'RETRY_BUDGET', 0), patch.object(codex.time, 'sleep', lambda _: None):
+            adapter.on_event('turn/started', {'threadId': 'parent-thread', 'turn': {'id': 'turn-1'}})
+            adapter.retry_started = codex.time.monotonic() - 1
+            adapter.turn_error = 'stream disconnected'
+            adapter.watch_retry('turn-1')
+        self.assertEqual(calls, ['turn/interrupt'])
+        self.assertIn('kept retrying', adapter.turn_error)
+
+    def test_failures_get_advice_and_compact_is_a_native_command(self):
+        self.assertTrue(codex.describe_failure('boom', {'contextWindowExceeded': None}).startswith('Codex ran out of context'))
+        self.assertTrue(codex.describe_failure('x', {'unauthorized': {'httpStatusCode': 401}}).startswith(codex.SIGNED_OUT))
+        self.assertEqual(codex.describe_failure('plain', None), 'plain')
+        adapter, output = self.adapter()
+        calls = []
+        adapter.rpc = lambda method, params, timeout=45: calls.append(method) or {}
+        adapter.send('/compact')
+        self.assertEqual(calls, ['thread/compact/start'])
+        adapter.turn_id = 'busy'
+        with self.assertRaises(ValueError):
+            adapter.send('/compact')
+
+    def test_a_signed_out_send_rechecks_the_account_and_refuses(self):
+        adapter, output = self.adapter()
+        adapter.signed_in = False
+        adapter.rpc = lambda method, params, timeout=45: {'requiresOpenaiAuth': True, 'account': None}
+        with self.assertRaises(RuntimeError) as raised:
+            adapter.send('hello')
+        self.assertTrue(str(raised.exception).startswith(codex.SIGNED_OUT))
+
+    def test_steer_correlates_delivery_and_never_retries_a_different_turn(self):
+        adapter, output = self.adapter()
+        adapter.turn_id = 'active'
+        adapter.on_event('turn/completed', {'turn': {'id': 'previous'}})
+        self.assertEqual(output, [])
+        calls = []
+        def rpc(method, params):
+            calls.append((method, params))
+            return {'turnId': 'active' if len(calls) == 1 else 'wrong'}
+        adapter.rpc = rpc
+        self.assertEqual(adapter.send('adjust', 'delivery1')['status'], 'accepted')
+        self.assertEqual(calls[0], ('turn/steer', {'expectedTurnId': 'active', 'threadId': 'parent-thread',
+                         'input': [{'type': 'text', 'text': 'adjust'}], 'clientUserMessageId': 'delivery1'}))
+        with self.assertRaises(RuntimeError):
+            adapter.send('again', 'delivery2')
+        self.assertEqual([m for m, _ in calls], ['turn/steer', 'turn/steer'])
+
+    def test_computer_use_consent_round_trip(self):
+        adapter, output = self.adapter()
+        sent = []
+        adapter.write = sent.append
+        params = {'serverName': 'cua_repl', 'mode': 'form',
+                  'message': 'Allow Computer Use to use "Google Chrome"?',
+                  'requestedSchema': {'type': 'object', 'properties': {}},
+                  '_meta': {'codex_approval_kind': 'mcp_tool_call', 'tool_name': 'get_app_state',
+                            'persist': ['session', 'always']}}
+        for i, decision in enumerate(['allow', 'deny']):
+            adapter.on_request({'id': i, 'method': 'mcpServer/elicitation/request', 'params': params})
+            card = output[-1]
+            self.assertEqual(card['request']['description'], params['message'])
+            self.assertEqual(card['request']['permission_suggestions'], [])
+            self.assertEqual(len(sent), i)
+            adapter.answer({'request_id': card['request_id'], 'response': {'behavior': decision}})
+            self.assertEqual(sent[-1], {'id': i, 'result': {
+                'action': 'accept' if i == 0 else 'decline', 'content': {} if i == 0 else None, '_meta': None}})
+        params['requestedSchema']['properties']['secret'] = {'type': 'string'}
+        adapter.on_request({'id': 3, 'method': 'mcpServer/elicitation/request', 'params': params})
+        self.assertIn('error', sent[-1])
+        self.assertFalse(adapter.approvals)
 
     def test_model_and_effort_changes_validate_before_the_next_real_turn(self):
         adapter, _ = self.adapter()

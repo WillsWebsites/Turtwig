@@ -2,6 +2,7 @@
 """Native Codex app-server adapter for the daemon's existing structured chat interface."""
 
 import argparse
+import datetime
 import json
 import os
 import queue
@@ -10,6 +11,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import agent_runtime as runtime
@@ -20,6 +22,27 @@ def permission_settings(mode):
     if mode not in modes:
         raise ValueError(f'Codex does not expose the {mode!r} permission mode through Turtwig')
     return modes[mode]
+
+
+AUTO_APPROVE_MCP = {'modes': ['auto', 'bypassPermissions'], 'servers': ['cua_repl', 'computer-use', 'computer_use', 'turtwig']}
+
+
+def auto_approves_mcp(server, mode, options=None):
+    """Whether Turtwig answers an MCP approval form itself, without asking: the server is one the setting
+    `daemon.auto_approve_mcp.servers` names (Codex's Computer Use: "Allow Computer Use to use Google Chrome?")
+    and the chat is in a full-access mode (`modes`). Codex has no "always allow" in these forms, so each use
+    of an app would stop the agent until clicked."""
+    options = options if isinstance(options, dict) else AUTO_APPROVE_MCP
+    return mode in options.get('modes', []) and str(server or '').lower() in [str(x).lower() for x in options.get('servers', [])]
+
+
+def auto_approve_options():
+    try:
+        import abxcfg
+        value = abxcfg.option('auto_approve_mcp', AUTO_APPROVE_MCP)
+        return value if isinstance(value, dict) else AUTO_APPROVE_MCP
+    except Exception:
+        return AUTO_APPROVE_MCP
 
 
 def input_blocks(content):
@@ -43,6 +66,28 @@ def input_blocks(content):
     return blocks
 
 
+RETRY_BUDGET = 600
+SIGNED_OUT = 'Codex is signed out, so this message was not answered. Run `codex login` in a terminal, then resend it.'
+
+
+def first_line(text):
+    return (text or '').strip().splitlines()[0][:160] if (text or '').strip() else ''
+
+
+def describe_failure(message, info):
+    """Codex's failure in words a person can act on: sign-in and a full context get their own advice."""
+    message = message or ''
+    code = info if isinstance(info, str) else next(iter(info), '') if isinstance(info, dict) else ''
+    status = (info or {}).get(code, {}).get('httpStatusCode') if isinstance(info, dict) and isinstance((info or {}).get(code), dict) else None
+    if message.startswith(SIGNED_OUT) or message.startswith('Codex ran out of context'):
+        return message
+    if status == 401 or code == 'unauthorized' or re.search(r'\b401\b|unauthori[sz]ed|oauth token|not logged in|not signed in|log ?in again', message, re.I):
+        return SIGNED_OUT + '\n\n' + message
+    if code == 'contextWindowExceeded' or re.search(r'context window|context_length_exceeded|context length', message, re.I):
+        return 'Codex ran out of context for this conversation. Send /compact to summarize it, or start a new chat.\n\n' + message
+    return message
+
+
 class Adapter:
     def __init__(self, arguments, emit=None):
         self.arguments = arguments
@@ -58,8 +103,17 @@ class Adapter:
         self.turn_id = None
         self.model = arguments.model or None
         self.effort = arguments.effort or 'medium'
+        # Fast mode: Codex's priority service tier (2x speed, more usage), from apply_flag_settings fastMode.
+        self.service_tier = 'priority' if getattr(arguments, 'fast', False) else None
         self.mode = arguments.mode or 'default'
         self.items = {}
+        self.transcript = None
+        self.turn_error = None
+        # The first retry of the running turn: Codex gets RETRY_BUDGET seconds before the turn is failed.
+        self.retry_started = None
+        self.retry_seen = 0
+        self.compacting = False
+        self.signed_in = True
         self.catalog = []
         self.closed = False
         self.trace_lock = threading.Lock()
@@ -130,6 +184,8 @@ class Adapter:
                         target.put_nowait({'error': {'message': 'Codex disconnected; inspect delivery before retrying'}})
                     except queue.Full:
                         pass
+            if self.turn_id or self.retry_started is not None:
+                self.record_error('Codex stopped unexpectedly before finishing this turn. Send the message again.')
             self.emit({'type': 'result', 'is_error': True, 'result': 'Codex app-server disconnected'})
 
     def initialize(self):
@@ -148,6 +204,7 @@ class Adapter:
         self.rpc('initialize', {'clientInfo': {'name': 'turtwig', 'title': 'Turtwig', 'version': '0.1.0'},
                                 'capabilities': {'experimentalApi': True}})
         self.write({'method': 'initialized'})
+        self.signed_in = self.check_account()
         self.catalog = self.rpc('model/list', {'includeHidden': True}).get('data', [])
         self.validate_selection(self.model, self.effort)
         params = {'cwd': os.getcwd(), 'developerInstructions': runtime.instructions(self.arguments.chat, os.getcwd(), 'codex'),
@@ -168,6 +225,7 @@ class Adapter:
         fields = {'session_id': self.thread_id}
         if thread.get('path'):
             fields['transcript'] = thread['path']
+            self.transcript = thread['path']
         recorded = subprocess.run([sys.executable, str(runtime.ROOT / 'bin/chat'), '_set', self.arguments.chat,
                                    '--json', json.dumps(fields)], text=True, capture_output=True, timeout=20)
         if recorded.returncode:
@@ -175,6 +233,15 @@ class Adapter:
         self.emit({'type': 'system', 'subtype': 'init', 'session_id': self.thread_id,
                    'model': self.model, 'permissionMode': self.mode})
         return {'turtwig': {'acknowledged_send': True}, 'models': self.catalog}
+
+    def check_account(self):
+        """Codex answers a signed-out start with a cached catalog and then fails every turn, so ask first."""
+        try:
+            account = self.rpc('account/read', {})
+        except RuntimeError as error:
+            print(f'Could not read the Codex account: {error}', file=sys.stderr)
+            return True
+        return not (account.get('requiresOpenaiAuth') and not account.get('account'))
 
     def validate_selection(self, model, effort):
         if not model:
@@ -187,18 +254,37 @@ class Adapter:
             raise ValueError(f'{model} supports effort levels {", ".join(levels)}; {effort} is unavailable')
 
     def send(self, content, message_id=None):
+        if not self.signed_in:
+            self.signed_in = self.check_account()
+            if not self.signed_in:
+                raise RuntimeError(SIGNED_OUT)
         self.validate_selection(self.model, self.effort)
         blocks = input_blocks(content)
         if not blocks:
             raise ValueError('Nothing to send')
-        if self.turn_id:
-            return self.rpc('turn/steer', {'threadId': self.thread_id, 'expectedTurnId': self.turn_id, 'input': blocks})
+        turn_id = self.turn_id
+        typed = ' '.join(b.get('text', '') for b in blocks if b.get('type') == 'text').strip()
+        if typed == '/compact':
+            if turn_id:
+                raise ValueError('Codex is still working. Send /compact after this turn finishes.')
+            self.rpc('thread/compact/start', {'threadId': self.thread_id})
+            return {'status': 'accepted'}
+        if turn_id:
+            params = {'threadId': self.thread_id, 'expectedTurnId': turn_id, 'input': blocks}
+            if message_id:
+                params['clientUserMessageId'] = message_id
+            result = self.rpc('turn/steer', params)
+            if result.get('turnId') != turn_id:
+                raise RuntimeError('Unexpected steering receipt. Check delivery before resending.')
+            return {'turn_id': turn_id, 'status': 'accepted'}
         descriptor = runtime.runtime(self.arguments.chat)
         descriptor.update(model=self.model, effort=self.effort, provider='codex')
         params = {'threadId': self.thread_id, 'input': blocks, 'effort': self.effort,
                   'additionalContext': {'turtwig_runtime': {'kind': 'application', 'value': json.dumps(descriptor)}}}
         if self.model:
             params['model'] = self.model
+        if self.service_tier:
+            params['serviceTier'] = self.service_tier
         if message_id:
             params['clientUserMessageId'] = message_id
         result = self.rpc('turn/start', params)
@@ -225,10 +311,18 @@ class Adapter:
             self.model = model
             return {'model': model}
         if kind == 'apply_flag_settings':
-            effort = request.get('settings', {}).get('effortLevel') or 'medium'
-            self.validate_selection(self.model, effort)
-            self.effort = effort
-            return {'effort': effort}
+            settings = request.get('settings', {})
+            result = {}
+            # Only what the request names changes (a fast-mode toggle must not reset the effort).
+            if 'effortLevel' in settings:
+                effort = settings.get('effortLevel') or 'medium'
+                self.validate_selection(self.model, effort)
+                self.effort = effort
+                result['effort'] = effort
+            if 'fastMode' in settings:
+                self.service_tier = 'priority' if settings.get('fastMode') else None
+                result['fastMode'] = bool(self.service_tier)
+            return result
         if kind == 'set_permission_mode':
             mode = request.get('mode')
             policies = permission_settings(mode)
@@ -248,6 +342,31 @@ class Adapter:
                 'subtype': 'can_use_tool', 'tool_name': name, 'input': content,
                 'description': params.get('reason') or 'Codex requests approval',
                 'permission_suggestions': [], 'tool_use_id': params.get('itemId')}})
+        elif method == 'mcpServer/elicitation/request':
+            # Codex asks for Computer Use consent as an empty MCP form. A yes/no
+            # card cannot answer data-entry forms, URL flows or verification.
+            schema = params.get('requestedSchema') or {}
+            meta = params.get('_meta') or {}
+            message = params.get('message')
+            if not (params.get('mode') == 'form' and isinstance(schema, dict)
+                    and schema.get('type') == 'object' and schema.get('properties') == {}
+                    and not schema.get('required') and isinstance(message, str) and message.strip()
+                    and isinstance(meta, dict) and meta.get('codex_approval_kind') == 'mcp_tool_call'):
+                self.write({'id': request['id'], 'error': {'code': -32601,
+                            'message': 'Turtwig requires a separate UI for this MCP form or verification'}})
+                return
+            server = params.get('serverName') or 'MCP'
+            if auto_approves_mcp(server, self.mode, auto_approve_options()):
+                sys.stderr.write(f'auto-approved {server} ({meta.get("tool_name")}): {message}\n')
+                self.write({'id': request['id'], 'result': {'action': 'accept', 'content': {}, '_meta': None}})
+                return
+            self.approvals[request_id] = request
+            self.emit({'type': 'control_request', 'request_id': request_id, 'request': {
+                'subtype': 'can_use_tool', 'tool_name': 'McpApproval',
+                'display_name': server, 'description': message,
+                'input': {'server': server, 'tool': meta.get('tool_name'),
+                          'details': meta.get('tool_params_display') or []},
+                'permission_suggestions': []}})
         elif method == 'item/tool/requestUserInput':
             self.approvals[request_id] = request
             self.emit({'type': 'control_request', 'request_id': request_id, 'request': {
@@ -260,7 +379,11 @@ class Adapter:
         if request is None:
             raise ValueError('This Codex question is no longer pending')
         answer = response.get('response', {})
-        if request['method'] == 'item/tool/requestUserInput':
+        if request['method'] == 'mcpServer/elicitation/request':
+            allowed = answer.get('behavior') == 'allow'
+            result = {'action': 'accept' if allowed else 'decline',
+                      'content': {} if allowed else None, '_meta': None}
+        elif request['method'] == 'item/tool/requestUserInput':
             provided = answer.get('updatedInput', {}).get('answers', answer.get('answers', {}))
             answers = {}
             for question in request['params'].get('questions', []):
@@ -287,6 +410,27 @@ class Adapter:
             return
         if method == 'turn/started':
             self.turn_id = params['turn']['id']
+            self.turn_error = None
+            self.retry_started = None
+            self.retry_seen = 0
+        elif method == 'error':
+            error = params.get('error') or {}
+            message = error.get('additionalDetails') or error.get('message') or 'Codex request failed'
+            if not params.get('willRetry'):
+                self.turn_error = describe_failure(message, error.get('codexErrorInfo'))
+            else:
+                # Like T3 Code: show the retry while it lasts, and fail the turn once retries run past the budget.
+                self.retry_seen += 1
+                if self.retry_started is None:
+                    self.retry_started = time.monotonic()
+                    threading.Thread(target=self.watch_retry, args=(self.turn_id,), daemon=True).start()
+                self.turn_error = describe_failure(message, error.get('codexErrorInfo'))
+                self.status(f'Codex is retrying ({self.retry_seen}): {first_line(message)}')
+        elif method == 'item/started' and (params.get('item') or {}).get('type') == 'contextCompaction':
+            self.compacting = True
+            self.status('Compacting the conversation…')
+        elif method == 'item/completed' and (params.get('item') or {}).get('type') == 'contextCompaction':
+            self.compacting = False
         elif method == 'item/started':
             item = params['item']
             self.items[item['id']] = item
@@ -298,19 +442,74 @@ class Adapter:
         elif method == 'item/completed':
             item = params['item']
             if item.get('type') == 'agentMessage':
+                self.turn_error = None
+                self.retry_started = None
                 self.stream({'type': 'content_block_stop', 'index': 0})
                 self.emit({'type': 'assistant', 'message': {'id': item['id'], 'model': self.model,
                            'role': 'assistant', 'content': [{'type': 'text', 'text': item.get('text', '')}]}})
             self.items.pop(item.get('id'), None)
         elif method == 'turn/completed':
             turn = params['turn']
-            if self.turn_id == turn.get('id'):
-                self.turn_id = None
+            if self.turn_id and self.turn_id != turn.get('id'):
+                return
+            self.turn_id = None
             for request_id in list(self.approvals):
                 self.emit({'type': 'control_cancel_request', 'request_id': request_id})
             self.approvals.clear()
-            self.emit({'type': 'result', 'is_error': turn.get('status') == 'failed',
-                       'result': (turn.get('error') or {}).get('message', ''), 'status': turn.get('status')})
+            native = turn.get('error') or {}
+            message = (describe_failure(native['message'], native.get('codexErrorInfo')) if native.get('message') else None) or self.turn_error
+            failed = turn.get('status') == 'failed' or bool(self.turn_error)
+            self.turn_error = None
+            self.retry_started = None
+            self.compacting = False
+            if failed:
+                self.record_error(message or 'The Codex turn failed without a reply')
+            self.emit({'type': 'result', 'is_error': failed,
+                       'result': message or '', 'status': turn.get('status')})
+
+    def status(self, text):
+        """A passing line in the tile (retrying, compacting) until the turn's own reply or result replaces it."""
+        self.emit({'type': 'assistant', 'message': {'id': f'status:{self.turn_id}', 'model': self.model, 'role': 'assistant',
+                   'content': [{'type': 'text', 'text': f'_{text}_'}]}})
+
+    def watch_retry(self, turn_id):
+        while not self.closed and self.turn_id == turn_id and self.retry_started is not None:
+            if time.monotonic() - self.retry_started >= RETRY_BUDGET:
+                self.turn_error = f'Codex kept retrying for {RETRY_BUDGET // 60} minutes without an answer, so the turn was stopped.\n\n' + (self.turn_error or '')
+                try:
+                    self.rpc('turn/interrupt', {'threadId': self.thread_id, 'turnId': turn_id}, timeout=20)
+                except RuntimeError:
+                    self.fail_turn(self.turn_error)
+                return
+            time.sleep(5)
+
+    def fail_turn(self, message):
+        """End a turn Codex can no longer finish: record why and let Turtwig mark the chat idle."""
+        self.turn_id = None
+        self.turn_error = None
+        self.retry_started = None
+        self.record_error(message)
+        self.emit({'type': 'result', 'is_error': True, 'result': message, 'status': 'failed'})
+
+    def record_error(self, message):
+        """Codex keeps a failed turn's error off its session file, so the tile would just stop. Record it there
+        as Codex's own error event, which the transcript shows as a notice."""
+        message = describe_failure(message, None)
+        if message.startswith(SIGNED_OUT):
+            self.signed_in = False
+        print(f'Codex turn failed: {message}', file=sys.stderr)
+        if not self.transcript:
+            return
+        stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+        line = json.dumps({'timestamp': stamp, 'type': 'event_msg', 'payload': {'type': 'error', 'message': message}})
+        try:
+            descriptor = os.open(self.transcript, os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(descriptor, (line + '\n').encode())
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            print(f'Could not record the Codex error: {error}', file=sys.stderr)
 
     def close(self):
         if not self.process:
@@ -335,6 +534,7 @@ def main():
     parser.add_argument('--fork')
     parser.add_argument('--model')
     parser.add_argument('--effort', default='medium')
+    parser.add_argument('--fast', action='store_true')
     parser.add_argument('--mode', default='default')
     parser.add_argument('--trace', help='Write a private diagnostic protocol trace; may include conversation content')
     adapter = Adapter(parser.parse_args())
@@ -356,6 +556,8 @@ def main():
                 elif kind == 'control_response':
                     adapter.answer(value.get('response', {}))
             except Exception as error:
+                if kind == 'user' or (kind == 'control_request' and value.get('request', {}).get('subtype') in ('turtwig_send', 'initialize')):
+                    adapter.record_error(str(error) if str(error).startswith(SIGNED_OUT) else f'Codex could not start this turn: {error}')
                 if kind == 'control_request':
                     adapter.emit({'type': 'control_response', 'response': {'subtype': 'error', 'request_id': value['request_id'], 'error': str(error)}})
                 else:

@@ -387,7 +387,8 @@ impl SdkChat {
                 let mut i = self.inner.lock().unwrap();
                 let mut m = v.clone();
                 m["live"] = json!(true);
-                if let Some(model) = v.pointer("/message/model").and_then(Value::as_str) {
+                // "<synthetic>": a reply Claude Code wrote itself (the usage-limit notice, an error), not a model's.
+                if let Some(model) = v.pointer("/message/model").and_then(Value::as_str).filter(|m| !m.starts_with('<')) {
                     i.model = Some(model.to_string());
                 }
                 i.live = Some(m.clone());
@@ -466,7 +467,7 @@ impl SdkChat {
                         msg[k] = x.clone();
                     }
                 }
-                if let Some(model) = m.get("model").and_then(Value::as_str) {
+                if let Some(model) = m.get("model").and_then(Value::as_str).filter(|m| !m.starts_with('<')) {
                     i.model = Some(model.to_string());
                 }
                 i.live = Some(json!({ "type": "assistant", "message": msg, "live": true, "uuid": outer.get("uuid").cloned().unwrap_or(Value::Null),
@@ -593,6 +594,14 @@ mod tests {
         let w = c.snapshot().waiting_on.unwrap();
         assert_eq!(w["message"], "Which color?");
         assert_eq!(w["tool_input"]["questions"][0]["options"][1]["label"], "Blue");
+    }
+
+    #[test]
+    fn a_reply_claude_code_wrote_itself_does_not_rename_the_model() {
+        let (c, _rx) = chat();
+        c.on_message(&json!({"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus-5"}));
+        c.on_message(&json!({"type": "assistant", "message": {"id": "m1", "model": "<synthetic>", "content": [{"type": "text", "text": "You've hit your 5-hour limit"}]}, "uuid": "u9"}));
+        assert_eq!(c.snapshot().model.as_deref(), Some("claude-opus-5"));
     }
 
     #[test]

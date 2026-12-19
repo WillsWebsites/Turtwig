@@ -51,12 +51,31 @@ pub(super) fn begin(chat: &str, delivery: &str, text: &str) -> Result<(Receipt, 
     Ok((Receipt { path, value }, false))
 }
 
+/** Whether any message has reached this chat's provider (a receipt marked accepted or submitted). */
+pub(super) fn any_delivered(chat: &str, generation: &Value) -> bool {
+    if !valid(chat) { return false; }
+    let dir = crate::util::agent_home().join("state/deliveries").join(chat);
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        std::fs::read_to_string(entry.path()).ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|v| delivered_in(&v, generation))
+    })
+}
+
+fn delivered_in(receipt: &Value, generation: &Value) -> bool {
+    receipt["context_generation"] == *generation && matches!(receipt["status"].as_str(), Some("accepted" | "submitted"))
+}
+
 pub(super) fn read(chat: &str, delivery: &str) -> Result<Value, String> {
     let text = std::fs::read_to_string(path(chat, delivery)?).map_err(|error| error.to_string())?;
     serde_json::from_str(&text).map_err(|error| error.to_string())
 }
 
 impl Receipt {
+    pub(super) fn set_generation(&mut self, generation: &Value) {
+        if generation.is_string() { self.value["context_generation"] = generation.clone(); }
+    }
+
     pub(super) fn status(&self) -> Value { self.value.clone() }
 
     pub(super) fn finish(&mut self, status: &str, error: Option<&str>) -> Result<(), String> {
@@ -69,6 +88,15 @@ impl Receipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_turns_do_not_count_as_first_message_after_clear() {
+        let mut receipt = json!({"status":"accepted"});
+        assert!(delivered_in(&receipt, &Value::Null));
+        assert!(!delivered_in(&receipt, &json!("new")));
+        receipt["context_generation"] = json!("new");
+        assert!(delivered_in(&receipt, &json!("new")));
+    }
 
     #[test]
     fn accepted_messages_deduplicate_but_uncertain_messages_cannot_replay() {

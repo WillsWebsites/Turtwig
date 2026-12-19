@@ -199,7 +199,21 @@ class Updater:
                 if time.monotonic() >= deadline:
                     raise RuntimeError('Turtwig did not quit; the installed bundle was left intact')
                 time.sleep(0.1)
+            self.wait_for_helpers()
         return health.get('build_id')
+
+    def helpers_running(self):
+        """The installed bundle's own helper processes (the browser's Chromium runs several)."""
+        listing = subprocess.run(['/bin/ps', '-axo', 'comm='], capture_output=True, text=True, check=True)
+        inside = str(self.destination / 'Contents/Frameworks') + '/'
+        return any(line.strip().startswith(inside) for line in listing.stdout.splitlines())
+
+    def wait_for_helpers(self, timeout=10):
+        # They outlive the app by a moment. Launch Services refuses to start the bundle while they
+        # are still going down (open fails with -600), and replacing the bundle under them is unsafe.
+        deadline = time.monotonic() + timeout
+        while self.helpers_running() and time.monotonic() < deadline:
+            time.sleep(0.2)
 
     @staticmethod
     def alive(process_id):
@@ -221,7 +235,16 @@ class Updater:
     def launch(self):
         # A direct exec from the detached installer can inherit the old app's
         # privacy attribution. Launch the exact bundle through Launch Services.
-        subprocess.run(['/usr/bin/open', str(self.destination)], check=True)
+        # Launch Services can still be letting go of the app that just quit (open fails with -600):
+        # asked again for a few seconds before giving up.
+        for attempt in range(8):
+            try:
+                subprocess.run(['/usr/bin/open', str(self.destination)], check=True)
+                break
+            except subprocess.CalledProcessError:
+                if attempt == 7:
+                    raise
+                time.sleep(1.5)
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             pid = self.installed_pid()

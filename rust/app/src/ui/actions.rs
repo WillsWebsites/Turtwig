@@ -15,6 +15,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("chat.configure", "{chat?, agent?, model?, effort?}: select the model, provider and reasoning effort for the next message, keeping this conversation and tile"),
     ("chat.new", "{dir?, repo?, name?, kind?, branch?, base?, prompt?, agent?, model?, select?}: start a chat at once; no dir = a fresh worktree in repo; agent: a key of `daemon.agents` (default `daemon.default_agent`); model: the agent's model; select (default `chat.select_new`): show it once it starts"),
     ("chat.show", "{chat}: select the worktree holding a chat with it as the active tab (the designer: open its panel); the default `notification.click`"),
+    ("companions.sync", "{chat}: refresh short progress summaries for this companion group without starting a model turn"),
     ("chat.send", "{chat, text}: send a message"),
     ("chat.keys", "{chat, keys: [..]}: press keys in the chat's session (Enter, Escape, Up, 1, ...)"),
     ("chat.archive / chat.stop / chat.start", "{chat}"),
@@ -23,11 +24,27 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("chat.take_over", "{chat}: ask, then close a chat in the program running it (super.engineering) and continue it here"),
     ("chat.open", "{chat, host?, force?}: open a chat as a tab, resuming its process if it isn't running (host: where a chat from `.history` lives)"),
     ("tab.move", "{chat?, target?: chat id, zone: before|after}: reorder a worktree's tabs (chat defaults to `dragged`; no target: last)"),
+    ("chat.scroll", "{chat?, dir: up | down, by?}: scroll a chat's transcript from the keyboard. With `dir`, each step is small at first and grows while the key repeats (held), like a terminal's scrolling; `by` scrolls exactly that many points. Scrolling up stops following new messages; reaching the end follows them again."),
     ("chat.interrupt", "{chat}: stop what the agent is doing (its `daemon.agents.<agent>.interrupt_keys`, default Escape), keeping the chat open"),
     ("chat.background", "{chat}: move the shell command the agent is waiting on to the background (`daemon.agents.<agent>.background_keys`; `.selected.chat.foreground_shell` says one is running), so the chat can go on"),
-    ("queue.remove / queue.edit / queue.send_now", "{chat, index}: drop a queued message, put it back in the composer to change, or send it now"),
+    ("queue.remove / queue.edit / queue.send_now", "{chat, index}: take a queued message off the queue and put it back in the composer (remove and edit both do this, so nothing is lost), or send it now"),
     ("clipboard.copy", "{text, quiet?}: put text on the clipboard (quiet: no \"Copied\" notice)"),
     ("clipboard.read", "{then}: `then` runs with the clipboard's text as `.input`"),
+    ("input.focus", "{id, select?}: put typing in the `input` node with this id (select: true selects its text, ready to replace)"),
+    ("browser.detach / browser.dock", "Move the browser between its grid tile and its own macOS window, keeping the existing pages."),
+    ("browser.location", "Focus and select the detached browser address."),
+    ("browser.navigate", "{tab, url}: open `url` in browser tab `tab` (a `webview` node's tab), making the tab if needed; `url` may be a bare host (localhost:3000, redo.com) or words to search for (settings `browser.search`, with {q})"),
+    ("browser.back / browser.forward / browser.reload / browser.stop", "{tab}: move through or reload the tab's history (`browser.reload` with hard: true skips the cache)"),
+    ("browser.zoom", "{tab, to?, by?}: page zoom (to: 1 is 100%; by: multiply)"),
+    ("browser.close", "{tab}: close the tab and drop its page"),
+    ("browser.focus / browser.blur", "{tab}: give the tab's page the keyboard, or take it back for the app"),
+    ("browser.eval", "{tab, js, then?}: run `js` in the tab's page (a function body: `return` a JSON value; `await` works); `then` runs with the value as `.input` (and `.error` when it threw)"),
+    ("browser.snapshot", "{tab, path, then?}: save what the tab shows as a PNG at `path`; `then` runs with the path as `.input`"),
+    ("browser.cdp", "{tab, method, params?, then?}: a Chrome DevTools Protocol method on the tab's page (Chromium engine), such as Input.dispatchMouseEvent or Network.enable; `then` runs with its result as `.input`. Outside tools attach to the same pages on `.browser.debug_port` (each tab is the page target `.browser.tabs[id].target`)"),
+    ("browser.set_cookies", "{file, then?}: put the cookies in `file` (a JSON list of DevTools Network.CookieParam objects) in the browser's cookie store, which all tabs share, and delete the file (Chromium engine); `then` runs with {set, refused} as `.input`. bin/chrome-import writes such a file from Chrome"),
+    ("browser.find", "{tab, text, next?, back?}: find in page (Chromium engine): highlight `text` and go to the first match; `next: true` moves to the next one (`back: true` the previous). Empty `text` ends it. `.browser.tabs[id].find` is {count, active}"),
+    ("browser.edit", "{tab, what}: an editing command on the tab's focused field: undo | redo | cut | copy | paste | select_all (Chromium engine). ⌘V ⌘C ⌘X ⌘A ⌘Z do this by themselves while a page has the keyboard"),
+    ("browser.devtools", "{tab}: open Chrome DevTools for the tab's page in their own window (Chromium engine)"),
     ("chat.fork", "{chat}: a new tab in the same worktree that starts from a copy of this chat's conversation"),
     ("completion.accept", "{index?}: take an entry from the composer's completion list (`.app.completion`)"),
     ("inbox.post", "{title, text?, chat?, source?, key?, force?}: add an item to the inbox (on the `daemon.inbox_host` machine, default the box; this one while it's down). Same `key` = one item, made unread again when its title or text changes (or with force)"),
@@ -285,9 +302,14 @@ impl Workspace {
         let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string).filter(|x| !x.is_empty());
         let chat = || s("chat").or_else(|| self.current_chat().map(|c| c.id.clone()));
         match name {
+            "companions.sync" => {
+                if let Some(id) = chat() { self.refresh_board(Some(&id), window, cx); }
+            }
             "state.set" => {
                 if let Some(k) = s("key") {
+                    let companions = k == "companions";
                     self.set_state(k, a.get("value").cloned().unwrap_or(Value::Null));
+                    if companions { self.refresh_board(None,window,cx); }
                 }
             }
             "state.toggle" => {
@@ -362,7 +384,7 @@ impl Workspace {
             }
             "chat.send" => {
                 if let (Some(id), Some(text)) = (chat(), s("text")) {
-                    self.call(Call::ChatSend { chat_id: id, text, delivery_id: Some(agent_box_protocol::delivery_id()) }, cx);
+                    self.call(Call::ChatSend { text: self.companion_message(&id, &text), chat_id: id, delivery_id: Some(agent_box_protocol::delivery_id()) }, cx);
                 }
             }
             "chat.keys" => {
@@ -383,6 +405,7 @@ impl Workspace {
             "chat.close" => {
                 if let Some(id) = chat() {
                     self.closed.insert(id.clone());
+                    if self.state.get("companions").and_then(|v| v.get(&id)).is_some() { self.refresh_board(None,window,cx); }
                     self.opened.remove(&id);
                     self.active_chat.retain(|_, c| c != &id);
                     let host = self.host_of_chat(&id);
@@ -407,6 +430,7 @@ impl Workspace {
                         && a.get("force").and_then(Value::as_bool) != Some(true);
                     let reopened = !self.chat(&id).is_some_and(|c| self.chat_open(c));
                     self.closed.remove(&id);
+                    if self.state.get("companions").and_then(|v| v.get(&id)).is_some() { self.refresh_board(None,window,cx); }
                     self.opened.insert(id.clone());
                     if reopened {
                         self.tab_to_end(&id);
@@ -487,9 +511,9 @@ impl Workspace {
                     if let Some(text) = text {
                         match name {
                             // Back into the composer (ahead of anything typed there), to change and send again.
-                            "queue.edit" => self.refill_composer(&id, &text, window, cx),
+                            // Remove does the same, so a removed message is never lost (clear the box to drop it).
                             "queue.send_now" => self.send_chat(&id, text, window, cx),
-                            _ => {}
+                            _ => self.refill_composer(&id, &text, window, cx),
                         }
                         changed = true;
                     }
@@ -502,6 +526,74 @@ impl Workspace {
                         let t = self.tr("copied", "Copied", &[]);
                         self.toast(t, window, cx);
                     }
+                }
+            }
+            "browser.detach" => {
+                if crate::webview::detached::open() { self.poll_browser(window, cx); }
+            }
+            "browser.dock" => {
+                if crate::webview::detached::dock(window) { self.poll_browser(window, cx); }
+            }
+            "browser.location" => crate::webview::detached::address_focus(),
+            "browser.navigate" | "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.zoom" | "browser.close" | "browser.focus" | "browser.blur" | "browser.eval" | "browser.snapshot" | "browser.cdp" | "browser.devtools" | "browser.set_cookies" | "browser.edit" | "browser.find" => {
+                let tab = s("tab").unwrap_or_default();
+                match name {
+                    "browser.navigate" => {
+                        let search = self.settings.text_at("browser.search", "https://www.google.com/search?q={q}");
+                        crate::webview::navigate(&tab, &crate::webview::address(&s("url").unwrap_or_default(), &search), window);
+                    }
+                    "browser.reload" if a.get("hard").and_then(Value::as_bool) == Some(true) => crate::webview::go(&tab, "hard_reload"),
+                    "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" => crate::webview::go(&tab, name.trim_start_matches("browser.")),
+                    "browser.zoom" => crate::webview::zoom(&tab, a.get("to").and_then(Value::as_f64), a.get("by").and_then(Value::as_f64)),
+                    "browser.close" => crate::webview::close(&tab),
+                    "browser.focus" => crate::webview::focus(&tab),
+                    "browser.blur" => crate::webview::blur(),
+                    "browser.devtools" => crate::webview::devtools(&tab),
+                    "browser.find" => crate::webview::find(&tab, &s("text").unwrap_or_default(), a.get("back").and_then(Value::as_bool) != Some(true), a.get("next").and_then(Value::as_bool) == Some(true)),
+                    "browser.edit" => {
+                        crate::webview::edit(&tab, &s("what").unwrap_or_default());
+                    }
+                    _ => {
+                        let request = if name == "browser.eval" {
+                            crate::webview::eval(&tab, &s("js").unwrap_or_default())
+                        } else if name == "browser.set_cookies" {
+                            crate::webview::set_cookies(std::path::Path::new(&crate::script::expand(&s("file").unwrap_or_default())))
+                        } else if name == "browser.cdp" {
+                            crate::webview::cdp(&tab, &s("method").unwrap_or_default(), a.get("params").cloned().unwrap_or_else(|| json!({})))
+                        } else {
+                            crate::webview::snapshot(&tab, &crate::script::expand(&s("path").unwrap_or_default()))
+                        };
+                        if let Some(then) = a.get("then").filter(|t| !t.is_null()) {
+                            self.browser_waits.insert(request, then.clone());
+                        }
+                    }
+                }
+                self.poll_browser(window, cx);
+                changed = true;
+            }
+            "input.focus" => {
+                let id = s("id").unwrap_or_default();
+                let select = a.get("select").and_then(Value::as_bool) == Some(true);
+                // A node inside a repeated one has the item's key after its id ("browser-url[term:browser]"):
+                // the bare id finds it too. One-line fields and text areas are kept apart.
+                let prefix = format!("{id}[");
+                let line = self.inputs.get(&id).cloned().or_else(|| self.inputs.iter().find(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| v.clone()));
+                if let Some(field) = line {
+                    crate::webview::blur();
+                    field.update(cx, |f, cx| {
+                        f.focus(window, cx);
+                        if select {
+                            f.select_all(window, cx);
+                        }
+                    });
+                } else if let Some(field) = super::widgets::field(&id) {
+                    crate::webview::blur();
+                    field.update(cx, |f, cx| {
+                        f.focus(window, cx);
+                        if select {
+                            f.select_all(window, cx);
+                        }
+                    });
                 }
             }
             "clipboard.read" => {
@@ -524,6 +616,36 @@ impl Workspace {
             }
             // Stop ends the turn (Esc in Claude Code), on either machine; the chat keeps running. A chat
             // super.engineering is running can only be stopped there.
+            "chat.scroll" => {
+                let id = s("chat").filter(|c| !c.is_empty()).or_else(|| self.current_chat().map(|c| c.id.clone()));
+                if let Some(id) = id {
+                    let now = std::time::Instant::now();
+                    let distance = match a.get("by").and_then(Value::as_f64) {
+                        Some(by) => by as f32,
+                        None => {
+                            // Presses within 180 ms of the last (a held key's repeats) speed up: 48 pt, then +30% a
+                            // step, up to 8x.
+                            let streak = match &self.scroll_streak {
+                                Some((c, at, n)) if *c == id && now.duration_since(*at).as_millis() < 180 => n + 1,
+                                _ => 0,
+                            };
+                            self.scroll_streak = Some((id.clone(), now, streak));
+                            let step = 48. * (1. + 0.3 * streak as f32).min(8.);
+                            if s("dir").as_deref() == Some("up") { -step } else { step }
+                        }
+                    };
+                    let follows = self.follow_mode() != "never";
+                    if let Some(l) = self.lists.get_mut(&id) {
+                        l.state.scroll_by(px(distance));
+                        // At the very end again: follow new messages, as a scroll to the end by hand does.
+                        if distance > 0. && l.state.is_scrolled_to_end() == Some(true) && follows {
+                            l.state.set_follow_mode(FollowMode::Tail);
+                            l.unseen = false;
+                        }
+                        self.notify_transcript(&id, cx);
+                    }
+                }
+            }
             "chat.interrupt" => {
                 if let Some(id) = chat() {
                     if self.chat(&id).is_some_and(|c| c.transport == "sdk") {
@@ -1474,7 +1596,11 @@ impl Workspace {
                     self.show_chat(&id, window, cx);
                 }
             }
-            "focus" => self.focus_area_action(s("area").as_deref().unwrap_or("composer"), chat(), window, cx),
+            "focus" => {
+                // Typing moves into the app: a page that had the keyboard gives it up.
+                crate::webview::blur();
+                self.focus_area_action(s("area").as_deref().unwrap_or("composer"), chat(), window, cx)
+            }
             "composer.accept_suggestion" => {
                 if let Some(id) = chat() {
                     self.ensure_composer(&id, window, cx);

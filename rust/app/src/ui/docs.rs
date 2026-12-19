@@ -279,6 +279,7 @@ Examples:
 | `chat.waiting` / `chat.finished` / `chat.stopped` | by `events_options.transitions` | `.chat` (`.chat.asks`: its last reply ends in a question), `.from` |
 | `chat.background_finished` | a chat.finished for a turn the agent started on its own (a subagent or background task reporting back) that ended without a reply or with a quiet one (`chat.quiet_reply`); nothing handles it by default | `.chat`, `.from` |
 | `chat.message` | a new message arrived in an open chat | `.chat`, `.message {kind, text}` |
+| `chat.sent` | you sent a message (the message box, `chat.send`) | `.chat`, `.text` |
 | `inbox.added` | an inbox item arrived, or an update made it unread again | `.item` (as in `.inbox.items`) |
 | `worktree.added` / `worktree.removed` | a worktree appeared / went | `.worktree`, `.host` |
 | `worktree.mr` | a worktree's merge request or its checks changed | `.worktree`, `.from` (the old one) |
@@ -422,7 +423,7 @@ fn schema() -> Value {
                     "as": {"type": "string"}, "key": {"type": "string"}, "props": {"type": "object"},
                     "style": {"$ref": "#/definitions/style"},
                     "on": {"type": "object", "properties": {"key": {"type": ["object", "array"]}}, "additionalProperties": {"$ref": "#/definitions/action"}},
-                    "menu": {"type": "array"}, "menu_on": {"enum": ["right_click", "click"]}, "tooltip": {"type": "string"}, "selection_root": {"type": "boolean"},
+                    "menu": {"type": "array"}, "menu_on": {"enum": ["right_click", "click", "native_click"]}, "tooltip": {"type": "string"}, "selection_root": {"type": "boolean"},
                     "focusable": {"type": ["boolean", "string"]}, "layer": {"type": ["string", "number"]},
                     "animate": {"type": "object"}, "transition": {"type": "object"},
                     "children": {"$ref": "#/definitions/node"}

@@ -1,177 +1,52 @@
 {
-  "bottom_tab": "terminal",
-  "brand_hop": false,
-  "collapsed:projects": true,
-  "designer_open": true,
-  "designer_width": 300.0,
-  "grid_scroll": 0.0,
-  "grid_thumb": 0.0,
-  "history_open": false,
-  "inbox_open": false,
-  "jr_role_version": 2,
-  "mode_menu_open": false,
-  "model_menu_open": false,
-  "ni:n437971108:i199720542": "Get Local Agents Prepped for Nights",
-  "ni:n437971108:i285091681": "auth.getredo.com Bugs",
-  "ni:n437971108:i342746593": "Public API Adoption (conventions)",
-  "ni:n437971108:i383934041": "Integrations on Public API",
-  "ni:n437971108:i384053802": "Prevent API Drift",
-  "ni:n437971108:i384205324": "MCP Skills and plugins",
-  "ni:n437971108:i394930618": "Update Agents (cost effective)",
-  "ni:n437971108:i430036764": "Microsfot Office MCP",
-  "ni:n437971108:i539374441": "Revenue through API metric",
-  "ni:n437971108:i539440052": "Dashboard for Merchants Using API (Also add latency)",
-  "ni:n437971108:i556118253": "Grok sign-in for merchant Tour Strike",
-  "ni:n437971108:i556643454": "Stuck Task Losing Dev Logs",
-  "ni:n437971108:i556730295": "GraphQL v3 is slow",
-  "ni:n437971108:i558587036": "Devp-137 Bug",
-  "ni:n437971108:i566474637": "Respond to GMs",
-  "ni:n437971108:i63326312": "Monitors",
-  "ni:n437971108:i653629737": "servers set to scale for papi v3",
-  "ni:n437971108:i931633741": "Jarron Jr",
-  "note_focus": "n437971108:i539374441",
-  "note_title:n437971108": "Finish by End of Week",
-  "notes:n437971108": [
+  "sidebar_open": false,
+  "sidebar_rail": false,
+  "sidebar_width": 272,
+  "designer_open": false,
+  "terminal_open": true,
+  "scroll_lock": false,
+  "tile_tabs": [
     {
-      "done": true,
-      "done_at": 1796091912.737105,
-      "id": "i285091681",
-      "indent": 0,
-      "section": "active"
+      "fixed": true,
+      "id": "work",
+      "name": "Development"
     },
     {
-      "done": true,
-      "done_at": 1796091913.43655,
-      "id": "i558587036",
-      "indent": 0,
-      "section": "active"
+      "fixed": true,
+      "id": "productivity",
+      "name": "Productivity"
     },
     {
-      "done": true,
-      "done_at": 1796091913.936442,
-      "id": "i556643454",
-      "indent": 0,
-      "section": "active"
-    },
-    {
-      "done": true,
-      "done_at": 1796091914.581093,
-      "id": "i566474637",
-      "indent": 0,
-      "section": "active"
-    },
-    {
-      "done": false,
-      "id": "i539440052",
-      "indent": 0
-    },
-    {
-      "done": false,
-      "id": "i383934041",
-      "indent": 0,
-      "section": "active"
-    },
-    {
-      "done": false,
-      "id": "i384053802",
-      "indent": 0,
-      "section": "active"
-    },
-    {
-      "done": false,
-      "id": "i384205324",
-      "indent": 0
-    },
-    {
-      "done": true,
-      "done_at": 1796091915.903109,
-      "id": "i556730295",
-      "indent": 0,
-      "section": "active"
-    },
-    {
-      "done": false,
-      "id": "i556118253",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i430036764",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i63326312",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i199720542",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i394930618",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i931633741",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i653629737",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i342746593",
-      "indent": 0,
-      "section": "backlog"
-    },
-    {
-      "done": false,
-      "id": "i539374441",
-      "indent": 0,
-      "section": "backlog"
+      "fixed": true,
+      "id": "personal",
+      "name": "Personal"
     }
   ],
-  "notes_done_closed:n437971108": false,
-  "notes_done_open:n437971108": false,
-  "scroll_lock": false,
-  "sidebar_dd_open": false,
-  "sidebar_history_open": true,
-  "sidebar_open": true,
-  "sidebar_rail": false,
-  "sidebar_redo_agents_open": true,
-  "sidebar_width": 220.0,
+  "usage_meter": "weekly",
+  "jr_role_version": 2,
+  "agent_repo": "turtwig",
+  "tab_cur": "work",
   "term_tiles": [
     {
-      "cwd": "",
-      "id": "n437971108",
+      "id": "notes",
       "kind": "notes",
-      "label": "Notes"
+      "label": "Notes",
+      "cwd": ""
     }
   ],
-  "terminal_height": 299.8828125,
-  "terminal_open": true,
-  "tile_color:term:designer": 5,
-  "tile_color:term:n437971108": 3,
-  "tile_color:term:slack": 1,
-  "tile_slots": {
-    "term:designer": 5,
-    "term:n437971108": 0
+  "tile_slots": {},
+  "tile_tab": {
+    "term:notes": "personal"
   },
-  "ultra": false,
-  "usage_cost_open": false,
-  "usage_meter": "weekly",
-  "usage_plan_open": false
+  "tab_slots": {
+    "work": {},
+    "personal": {
+      "term:notes": 0
+    }
+  },
+  "tab_sel": {
+    "work": "cell:0",
+    "personal": "term:notes"
+  },
+  "notes:notes": []
 }

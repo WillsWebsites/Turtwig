@@ -1,7 +1,11 @@
 // Agents that look idle but are really waiting: their turn ended, yet they still have background work
 // running (a Cursor cloud agent they delegated to, a background shell, a subagent), or their last
 // message says they're waiting on a cloud agent. Publishes `.data.bg_wait`:
-//   { <chat id>: { n, label } }  (only chats that are idle and waiting)
+//   { <chat id>: { n, label, wake } }  (only chats that are idle and waiting)
+// `wake` is whether the agent will message you by itself when the work ends: true for background work
+// the agent's own process registered (a shell it started in the background, with a task id) while that
+// process is alive, since it is told when the task exits and takes a turn. False for a wait only
+// guessed from the last message's wording ("when it finishes"): nothing will wake it.
 // so tiles can show a yellow light instead of a green "idle" one. Checked every 3 s.
 
 fn looks_like_cloud_wait(msg: &str) -> Option<String> {
@@ -36,11 +40,12 @@ fn check() {
             let bg = i["views"]["transcripts"][id.as_str()]["background"].as_array().cloned().unwrap_or_default();
             if !bg.is_empty() {
                 let label = bg.iter().filter_map(|b| b["label"].as_str()).next().unwrap_or("background work").to_string();
-                out[id.as_str()] = json!({ "n": bg.len(), "label": label });
+                let wake = c["transport"].as_str() == Some("sdk") && bg.iter().all(|b| b["task_id"].is_string());
+                out[id.as_str()] = json!({ "n": bg.len(), "label": label, "wake": wake });
                 continue;
             }
             if let Some(label) = looks_like_cloud_wait(c["last_message"].as_str().unwrap_or("")) {
-                out[id.as_str()] = json!({ "n": 1, "label": label });
+                out[id.as_str()] = json!({ "n": 1, "label": label, "wake": false });
             }
         }
         if ab::context()["data"]["bg_wait"] != out {

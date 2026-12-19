@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 pub const NODE_TYPES: &[(&str, &str)] = &[
     ("input", "A text field bound to a state key: `props.state` (key; the field follows it while not focused), `props.placeholder`, `props.autofocus`, `props.appearance` (false: no border), `props.password` (masked; `props.mask_toggle` adds an eye button), `props.disabled`, `props.max_length`, `props.field` (style object for the field: color, font_size, background, padding...). `props.multiline` makes it a text area (`props.rows`, or `props.min_rows`/`props.max_rows` to grow; Enter adds a line unless `props.submit_on_enter`, cmd-Enter submits). Read the text as `.state.<key>`. Or `props.value` (follows the context while the field isn't focused). `on.submit` runs on Enter, `on.change` on every edit, both with the text as `.input`."),
+    ("skeleton", "A loading placeholder: a rounded block that gently pulses where content will go. Size it with `style` (width, height, radius); `props.color` (default @hover), `props.period_ms` (1400). Holds still when motion is off."),
     ("spinner", "A loading spinner. `props.size`: xsmall | small | medium | large, or points; `props.color` (else style `color`)."),
     ("checkbox", "A checkbox bound to `props.state` (true/false; or `props.checked` without state) with `props.label`. `props.disabled`; looks: `props.box`, `props.box_checked` (style objects), `props.icon` (check), `props.icon_size`. `on.change` gets `.value`. Agents: `ui.click {id}`."),
     ("switch", "A toggle switch, like checkbox: `props.state` | `props.checked`, `props.label`, `props.disabled`; looks: `props.track`, `props.track_on`, `props.thumb` (style objects)."),
@@ -35,6 +36,23 @@ pub const EVENTS: &[&str] = &["change"];
 
 /** Widgets that draw their own `children` (render.rs must not draw them again). */
 pub const OWNS_CHILDREN: &[&str] = &["timer"];
+
+/** An `input` node's field by node id (`input.focus`). A node inside a repeated one has the item's key after
+its id ("browser-url[term:browser]"): the bare id finds it too. */
+pub(crate) fn field(id: &str) -> Option<Entity<TextareaState>> {
+    TEXTAREAS.with(|t| {
+        let t = t.borrow();
+        t.get(id).cloned().or_else(|| {
+            let prefix = format!("{id}[");
+            t.iter().find(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| v.clone())
+        })
+    })
+}
+
+/** The `input` node (its id) whose field has the keyboard. */
+pub(crate) fn focused_field(window: &Window, cx: &App) -> Option<String> {
+    TEXTAREAS.with(|t| t.borrow().iter().find(|(_, f)| f.read(cx).focus_handle(cx).is_focused(window)).map(|(id, _)| id.clone()))
+}
 
 thread_local! {
     static TEXTAREAS: RefCell<HashMap<String, Entity<TextareaState>>> = RefCell::new(HashMap::new());
@@ -270,6 +288,15 @@ impl Workspace {
                     Some(Value::Number(n)) => vec![self.sized_spinner(n.as_f64().unwrap_or(16.) as f32, color, cx)],
                     other => vec![self.spinner(other.and_then(Value::as_str), color, cx)],
                 }
+            }
+            "skeleton" => {
+                let theme = &self.settings.theme;
+                let color = props.get("color").and_then(|c| style::color(c, theme)).or_else(|| style::color(&Value::from("@hover"), theme)).unwrap_or(rgba(0xffffff14).into());
+                let radius = st.get("radius").and_then(Value::as_f64).unwrap_or(6.) as f32;
+                let period = props.get("period_ms").and_then(Value::as_f64).unwrap_or(1400.) as f32;
+                // The pulse redraws only the region holding it, at motion.pulse_fps; still when motion is off.
+                let opacity = if self.motion.borrow().enabled { pulsating_between(0.45, 1.)(self.pulse_phase(period, cx)) } else { 0.75 };
+                vec![div().size_full().rounded(px(radius)).bg(color).opacity(opacity).into_any_element()]
             }
             "checkbox" | "switch" => vec![self.toggle_widget(kind, id, props, obj, ctx, cx)],
             "slider" => vec![self.slider_widget(id, props, obj, ctx, cx)],

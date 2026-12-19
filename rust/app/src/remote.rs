@@ -163,6 +163,9 @@ fn session(
         c.arg("-T").args(&spec.ssh_options).args([&spec.ssh_host, &format!("{} connect{zlib}", spec.daemon)]);
         c
     };
+    // Not a fork with a pre_exec closure: forking this process (Chromium's threads and atfork handlers are in
+    // it) can crash in the child. The debug port's socket is marked close-on-exec instead (chromium.rs), so
+    // the daemon doesn't inherit it.
     let child = cmd
         .env("PATH", path)
         .stdin(Stdio::piped())

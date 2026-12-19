@@ -15,6 +15,13 @@ edits. Preserve all existing uncommitted and untracked work. Do not reset, clean
 stash, change branches, commit, or push unless the current task authorizes it.
 Coordinate with any other agent working on the same files or installing a build.
 
+## Turtwig Dev (William's Mac)
+
+On William's Mac, unapproved changes are made and tested in Turtwig Dev, an isolated second instance
+(`~/dev/turtwig-dev`, `~/.agent-box-dev`), and applied here only after he confirms. Read
+`~/.agent-box-dev/DEV_WORKFLOW.md` first. Instances honor `AGENT_BOX_HOME` (daemon home, socket,
+chats) and `AGENT_BOX_SETTINGS_DIR`; `window.activate_on_start: false` opens the window without focus.
+
 ## Choose the owning layer
 
 - Live `settings.jsonc`: layout, theme, keys, actions, and component overrides.

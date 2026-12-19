@@ -17,8 +17,12 @@ pub fn home() -> PathBuf {
     PathBuf::from("/")
 }
 
+/** ~/.agent-box, or `AGENT_BOX_HOME` (a separate instance, such as Turtwig Dev, with its own chats and socket). */
 pub fn agent_home() -> PathBuf {
-    home().join(".agent-box")
+    match std::env::var_os("AGENT_BOX_HOME").filter(|h| !h.is_empty()) {
+        Some(h) => PathBuf::from(h),
+        None => home().join(".agent-box"),
+    }
 }
 
 pub fn socket_path() -> PathBuf {

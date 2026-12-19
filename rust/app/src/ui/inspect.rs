@@ -303,11 +303,43 @@ impl Workspace {
         let default = settings::dir().join("snapshot.png");
         let path = path.map(|p| std::path::PathBuf::from(crate::script::expand(&p))).unwrap_or(default.clone());
         let mirror = path == default;
+        // Chromium's pages aren't in the window server's picture of the window (see webview::Showing): each
+        // one showing is asked for its own picture, laid over its spot afterwards.
+        #[cfg(target_os = "macos")]
+        let showing = crate::webview::capture_showing();
+        let points_wide = f64::from(f32::from(window.viewport_size().width));
         cx.spawn_in(window, async move |this, cx| {
             let target = path.clone();
+            #[cfg(target_os = "macos")]
+            let pages = {
+                let mut waiting = showing;
+                let mut pages = vec![];
+                // Up to 3 s for the pages to answer; one that doesn't stays blank.
+                for _ in 0..100 {
+                    let mut still = vec![];
+                    for s in waiting {
+                        match crate::chromium::take_capture(s.key) {
+                            Some(Some(png)) => pages.push((s, png)),
+                            Some(None) => {}
+                            None => still.push(s),
+                        }
+                    }
+                    waiting = still;
+                    if waiting.is_empty() {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
+                }
+                pages
+            };
             // In-process, from the window server: no Screen Recording permission involved (macos::capture_window).
             #[cfg(target_os = "macos")]
-            let result = cx.background_spawn(async move { crate::macos::capture_window(id, &target) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    crate::macos::capture_window(id, &target)?;
+                    crate::webview::lay_over(&target, points_wide, &pages)
+                })
+                .await;
             #[cfg(not(target_os = "macos"))]
             let result: Result<(), String> = Err(format!("no window capture on this platform ({id}, {})", target.display()));
             let ok = result.is_ok();

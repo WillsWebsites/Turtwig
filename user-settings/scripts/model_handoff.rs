@@ -1,16 +1,23 @@
 const DESIGNER_BRIEF: &str = "You are the live designer for the Turtwig app, continuing the designer's work on another model. The user is watching the app: every save of settings.jsonc in this folder reloads the window and animates the change. Before your first change, read SETTINGS.md here; it documents every setting and holds the full defaults. Edit only settings.jsonc and keep the user's existing overrides. Prefer small `patch` ops on default nodes by id (move, set, insert, replace, remove) over copying whole components or views. Give nodes you add or move a stable `id`. After each save, read problems.txt and fix whatever it lists. To see the app as the user does, read inspect.json (live state and layout) and activity.log, or write {\"do\": \"app.snapshot\"} to run.json and then read snapshot.png. When a change needs behavior the settings can't express, write a Rust script in scripts/<name>.rs (see Scripts in SETTINGS.md). Reply in one or two plain sentences.";
 
-fn selection(chat: &str, pick: Value) {
-    let ctx = ab::context();
-    let mut picks = ctx["data"]["model_selection"].as_object().cloned().unwrap_or_default();
-    picks.insert(chat.to_string(), pick);
-    ab::data("model_selection", picks);
-    let id = chat.to_string();
-    ab::after(250, move || settle(id, 40));
+// The picker is optimistic. A revision never repeats, even after a save has started, so an older
+// response or timer cannot overwrite a newer keypress.
+thread_local! {
+    static REVISION: std::cell::RefCell<std::collections::HashMap<String, u64>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static PENDING: std::cell::RefCell<std::collections::HashMap<String, (u64, Value)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static INFLIGHT: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    static FAST_SENT: std::cell::RefCell<std::collections::HashMap<String, String>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
-
-fn settle(id: String, left: usize) {
+fn revision(id: &str) -> u64 { REVISION.with(|r| *r.borrow().get(id).unwrap_or(&0)) }
+fn selection(id: &str, pick: Value) {
+    let mut picks = ab::context()["data"]["model_selection"].as_object().cloned().unwrap_or_default();
+    picks.insert(id.to_string(), pick);
+    ab::data("model_selection", picks);
+}
+fn settle(id: String, gen: u64, key_seq: u64, left: usize) {
+    if revision(&id) != gen || PENDING.with(|p| p.borrow().contains_key(&id)) || INFLIGHT.with(|p| p.borrow().contains(&id)) { return; }
     let ctx = ab::context();
+    if ctx["data"]["model_key_seq"][id.as_str()].as_u64().unwrap_or(0) != key_seq { return; }
     let picked = &ctx["data"]["model_selection"][id.as_str()];
     let current = ctx["chats"].as_array().and_then(|cs| cs.iter().find(|c| c["id"].as_str() == Some(id.as_str())));
     let settled = current.is_some_and(|c| c["agent"] == picked["agent"] && c["model"] == picked["model"] && c["effort"] == picked["effort"]);
@@ -18,35 +25,106 @@ fn settle(id: String, left: usize) {
         let mut picks = ctx["data"]["model_selection"].as_object().cloned().unwrap_or_default();
         picks.remove(&id);
         ab::data("model_selection", picks);
-    } else {
-        ab::after(250, move || settle(id, left - 1));
-    }
+    } else { ab::after(250, move || settle(id, gen, key_seq, left - 1)); }
 }
-
-fn choose(args: Value) {
+fn current_pick(chat: &Value) -> Value {
+    let id = chat["id"].as_str().unwrap_or("");
+    let picked = &ab::context()["data"]["model_selection"][id];
+    if picked.is_object() { return picked.clone(); }
+    let model = chat["model"].as_str().filter(|m| !m.is_empty()).map(|m| json!(m)).unwrap_or_else(|| chat["model_used"].clone());
+    json!({ "agent": chat["agent"].as_str().unwrap_or("claude"), "model": model, "effort": chat["effort"], "levels": chat["effort_levels"] })
+}
+fn flush(id: String, gen: u64) {
+    if INFLIGHT.with(|f| f.borrow().contains(&id)) { return; }
+    let Some(want) = PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        match p.get(&id) { Some((g, _)) if *g == gen => p.remove(&id).map(|(_, w)| w), _ => None }
+    }) else { return };
     let ctx = ab::context();
-    let id = args["chat"].as_str().unwrap_or("").to_string();
-    let Some(chat) = ctx["chats"].as_array().and_then(|cs| cs.iter().find(|c| c["id"].as_str() == Some(id.as_str()))) else {
-        ab::notify("Couldn't find this conversation.");
-        return;
-    };
-    let host = chat["host"].as_str().unwrap_or("mac").to_string();
-    // What's typed in the message box rides through the switch (like T3 Code, whose draft is per
-    // thread and independent of the model picked for it).
-    let draft = draft_of(&id);
+    let host = ctx["chats"].as_array().and_then(|cs| cs.iter().find(|c| c["id"].as_str() == Some(id.as_str())))
+        .and_then(|c| c["host"].as_str()).unwrap_or("mac").to_string();
+    INFLIGHT.with(|f| { f.borrow_mut().insert(id.clone()); });
     let mut request = json!({"subtype": "select_model"});
-    for key in ["agent", "model", "effort"] {
-        if let Some(value) = args.get(key) { request[key] = value.clone(); }
-    }
-    let id2 = id.clone();
+    for key in ["agent", "model", "effort"] { if let Some(value) = want.get(key) { request[key] = value.clone(); } }
+    let callback_id = id.clone();
+    let key_seq = ctx["data"]["model_key_seq"][id.as_str()].as_u64().unwrap_or(0);
+    let draft = draft_of(&id);
     ab::daemon_on(Some(&host), "chat_control", json!({"chat_id": id, "request": request}), move |r, err| {
+        INFLIGHT.with(|f| { f.borrow_mut().remove(&callback_id); });
+        if let Some(next) = PENDING.with(|p| p.borrow().get(&callback_id).map(|(g, _)| *g)) {
+            flush(callback_id, next);
+            return;
+        }
+        if revision(&callback_id) != gen || ab::context()["data"]["model_key_seq"][callback_id.as_str()].as_u64().unwrap_or(0) != key_seq { return; }
         if let Some(err) = err {
             ab::notify(format!("Couldn't change model settings: {err}"));
+            let mut picks = ab::context()["data"]["model_selection"].as_object().cloned().unwrap_or_default();
+            picks.remove(&callback_id);
+            ab::data("model_selection", picks);
         } else {
             let mut pick = r["selection"].clone();
             pick["levels"] = r["levels"].clone();
-            selection(&id2, pick);
-            keep_draft(id2, draft);
+            selection(&callback_id, pick);
+            keep_draft(callback_id.clone(), draft);
+            ab::after(250, move || settle(callback_id, gen, key_seq, 40));
+        }
+    });
+}
+fn choose(args: Value) {
+    let ctx = ab::context();
+    let id = args["chat"].as_str().unwrap_or("").to_string();
+    // A keypress queued before a newer keypress must not rewind the optimistic picker.
+    if args["key_seq"].as_u64().is_some_and(|seq| seq < ctx["data"]["model_key_seq"][id.as_str()].as_u64().unwrap_or(0)) { return; }
+    if args["key_seq"].is_null() {
+        let mut seqs = ctx["data"]["model_key_seq"].as_object().cloned().unwrap_or_default();
+        let seq = seqs.get(&id).and_then(Value::as_u64).unwrap_or(0) + 1;
+        seqs.insert(id.clone(), json!(seq));
+        ab::data("model_key_seq", seqs);
+    }
+    let Some(chat) = ctx["chats"].as_array().and_then(|cs| cs.iter().find(|c| c["id"].as_str() == Some(id.as_str()))).cloned() else {
+        ab::notify("Couldn't find this conversation."); return;
+    };
+    let mut pick = current_pick(&chat);
+    if args.get("agent").is_some_and(|a| *a != pick["agent"]) && args.get("effort").is_none() { pick["effort"] = Value::Null; pick["levels"] = Value::Null; }
+    for key in ["agent", "model", "effort"] { if let Some(value) = args.get(key) { pick[key] = value.clone(); } }
+    selection(&id, pick.clone());
+    let gen = REVISION.with(|r| { let mut r = r.borrow_mut(); let n = r.entry(id.clone()).or_insert(0); *n += 1; *n });
+    PENDING.with(|p| { p.borrow_mut().insert(id.clone(), (gen, pick)); });
+    ab::after(180, move || flush(id, gen));
+}
+
+// Fast mode (state.fast_mode {chat: true}), as T3 Code's Standard / Fast: Claude's fastMode setting, Codex's
+// priority service tier. Applied to the running process now, and again whenever the chat's process starts.
+fn fast(args: Value) {
+    let id = args["chat"].as_str().unwrap_or("").to_string();
+    if id.is_empty() {
+        return;
+    }
+    let mut all = ab::context()["state"]["fast_mode"].as_object().cloned().unwrap_or_default();
+    // `on` from a template may come as "true" / "false"; none toggles.
+    let on = match args.get("on") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(t)) if t == "true" || t == "false" => t == "true",
+        _ => all.get(&id).and_then(Value::as_bool) != Some(true),
+    };
+    if on { all.insert(id.clone(), json!(true)); } else { all.remove(&id); }
+    ab::set("fast_mode", Value::Object(all));
+    FAST_SENT.with(|f| f.borrow_mut().remove(&id));
+    send_fast(&id, on);
+}
+
+fn send_fast(id: &str, on: bool) {
+    let ctx = ab::context();
+    let Some(chat) = ctx["chats"].as_array().and_then(|cs| cs.iter().find(|c| c["id"].as_str() == Some(id))).cloned() else { return };
+    if chat["alive"].as_bool() == Some(false) || chat["transport"].as_str() != Some("sdk") {
+        return;
+    }
+    let host = chat["host"].as_str().unwrap_or("mac").to_string();
+    let launch = chat["launched_at"].to_string();
+    let id2 = id.to_string();
+    ab::daemon_on(Some(&host), "chat_control", json!({"chat_id": id, "request": {"subtype": "apply_flag_settings", "settings": {"fastMode": on}}}), move |_, err| {
+        if err.is_none() {
+            FAST_SENT.with(|f| f.borrow_mut().insert(id2, launch));
         }
     });
 }
@@ -136,4 +214,20 @@ fn init() {
     ab::action("model.select", |args, _| choose(args));
     ab::action("model.handoff", |args, _| choose(args));
     ab::action("designer.handoff", |args, _| designer(args));
+    ab::action("model.fast", |args, _| fast(args));
+    // A chat in fast mode whose process (re)started: give the new process the setting too.
+    ab::every(3000, || {
+        let ctx = ab::context();
+        let Some(on) = ctx["state"]["fast_mode"].as_object().cloned() else { return };
+        for (id, v) in on {
+            if v.as_bool() != Some(true) {
+                continue;
+            }
+            let Some(chat) = ctx["chats"].as_array().and_then(|cs| cs.iter().find(|c| c["id"].as_str() == Some(id.as_str()))).cloned() else { continue };
+            let launch = chat["launched_at"].to_string();
+            if FAST_SENT.with(|f| f.borrow().get(&id) != Some(&launch)) {
+                send_fast(&id, true);
+            }
+        }
+    });
 }

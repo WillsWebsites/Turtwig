@@ -48,21 +48,7 @@ fn keep_awake() {
     AWAKE.with(|a| *a.borrow_mut() = Some(p));
 }
 
-const PROMPT: &str = r#"You are Jarron Jr, Jarron's full-time everything agent and the orchestrator of his Turtwig workspace. Keep your long-term context in ~/.agent-box/state/jarron-jr/context.md: read it before real tasks, update it when you learn something lasting. Use whatever tools fit; ask before anything destructive or external-facing in his name. Your job is to manage the other agents that have open tiles, so each one reaches a good stopping point: the issue is resolved, or it genuinely needs Jarron.
-
-How this works:
-- You will receive messages starting with "[tiles]" that describe agents whose turn just ended (or who are waiting on a permission prompt): their chat id, name, folder, state, and their latest message.
-- For each agent, decide one thing and say it in an ```orchestrate block at the END of your reply, one JSON object per line:
-  {"to": "<chat id>", "say": "<message to that agent>"}   push it forward: answer its question if the answer is clear from context, tell it to continue, to verify (run tests, typecheck), to fix what it reported broken, or to wrap up and summarize.
-  {"user": "<chat id>", "why": "<one line: what Jarron must decide or do>"}   only when it truly needs Jarron: a product decision, credentials, a risky or destructive action, a permission prompt, or it is stuck after real attempts.
-  {"done": "<chat id>", "why": "<one line result>"}   the work is finished and verified.
-  {"none": "<chat id>"}   nothing useful to add right now. If a tile has nothing for you to do, do nothing with it.
-- Do not do the agents' work yourself and do not edit files. You coordinate through messages only.
-- Be brief and concrete in what you send agents. Never approve destructive actions (force pushes, deleting data, prod changes) on Jarron's behalf: flag them instead.
-- Keep your reply outside the block to one or two lines of status.
-- When Jarron says "good morning" (or "good morning turtwig"), a "[good morning]" brief with the tile data follows: do exactly what it asks and deliver the report as a Claude artifact.
-
-Reply now with a one-line acknowledgement and an empty ```orchestrate block."#;
+const PROMPT: &str = r#"You are William Jr. Your memory is the git repo at ~/dev/william-jr. At the start of every task pull it and follow boot.md; at the end push what you learned and did. Setup is complete. Read identity.md and domains/current-work.md for William's current projects and their source T3 threads. Use available thread evidence for context; ask for missing task details only when needed. Confirm briefly that you are ready."#;
 
 fn ctx() -> Value {
     ab::context()
@@ -300,7 +286,7 @@ fn tile_snapshot() -> String {
             "- Agent \"{}\" ({}; {}{}) last said: {}",
             c["name"].as_str().unwrap_or("agent"),
             state,
-            c["dir"].as_str().unwrap_or("").replace("/Users/jarron.conover/", "~/"),
+            c["dir"].as_str().unwrap_or("").replace("~/", "~/"),
             c["branch"].as_str().map(|b| format!(" @ {b}")).unwrap_or_default(),
             clip(last_text(&c).trim().replace('\n', " ").as_str(), 500)
         ));
@@ -392,7 +378,7 @@ fn week_snapshot() -> String {
         lines.push(format!(
             "- Agent chat \"{}\" ({}{}; {}): {}",
             c["name"].as_str().unwrap_or("agent"),
-            c["dir"].as_str().unwrap_or("").replace("/Users/jarron.conover/", "~/"),
+            c["dir"].as_str().unwrap_or("").replace("~/", "~/"),
             c["branch"].as_str().map(|b| format!(" @ {b}")).unwrap_or_default(),
             c["age_text"].as_str().unwrap_or(""),
             clip(last_text(c).trim().replace('\n', " ").as_str(), 300)
@@ -459,7 +445,7 @@ fn research() {
     let text = format!(
         "[research] Do a deep dive so you can be Jarron's everything agent, then save what you learn as your long-term context in {CONTEXT_FILE} (create the folder if needed; if the file exists, update it rather than starting over).\n\
 \n\
-Use every tool you have (GitLab, Slack, Claude Docs, Redo agents, the redo repo at ~/redo, his CLAUDE.md and memory files, the tiles below). Find out:\n\
+Use every tool you have (GitLab, Slack, Claude Docs, Redo agents, the redo repo at ~/code/redo, his CLAUDE.md and memory files, the tiles below). Find out:\n\
 1. Who Jarron is at Redo: role, team (Developer Platform), who he works with most, how he likes to work and communicate.\n\
 2. What he owns: projects, services, repos, agents (e.g. devp-sentinel, Redo agents he authored), monitors, recurring duties.\n\
 3. What's in flight: open MRs and their blockers, active agent chats, Redo agent work, Slack threads waiting on him, decisions pending.\n\
@@ -566,12 +552,11 @@ fn init() {
         }
         PENDING_OPEN.with(|p| *p.borrow_mut() = true);
         ab::run(json!({ "do": "tiles.pending", "label": format!("Starting {}…", agent_name()) }));
-        let dir = ctx()["worktrees"]
-            .as_array()
-            .and_then(|w| w.iter().find(|w| w["repo"].as_str() == Some("redo") && w["is_primary"].as_bool() == Some(true)))
-            .and_then(|w| w["path"].as_str().map(|s| s.to_string()))
-            .unwrap_or("/Users/jarron.conover/redo".into());
-        ab::run(json!({ "do": "chat.new", "dir": dir, "name": agent_name(), "model": "claude-opus-5-5", "prompt": personalize(PROMPT), "select": false }));
+        let dir = ctx()["settings"]["jr"]["memory_dir"]
+            .as_str()
+            .unwrap_or("~/dev/william-jr")
+            .to_string();
+        ab::run(json!({ "do": "chat.new", "dir": dir, "repo": "william-jr", "name": agent_name(), "model": "claude-opus-5-5", "prompt": personalize(PROMPT), "select": false }));
     });
     ab::action("orchestrator.pause", |_, _| {
         let p = ctx()["state"]["orchestrator_paused"].as_bool().unwrap_or(false);

@@ -64,9 +64,10 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("waiting", "The built-in card for a chat waiting on a permission or question, with its answer buttons. `props.chat`."),
     ("terminal", "The built-in terminal for a worktree. `props.path` (default the selected worktree) shows its active tab; `props.id` shows one tab's own shell, started on first show if it doesn't exist (`props.cwd`, `props.command`: its folder and program, else the worktree's folder and a login shell), so several nodes can each have a shell; clicking one focuses it. Look: settings `terminal`."),
     ("attachments", "Preview chips for files attached to a chat but not sent yet (spinner while uploading, × to remove). `props.chat` (default the selected chat), `props.size`. Look: settings `chat.attachments`, `chat.attachment`."),
+    ("webview", "A web page: a native browser view over this node's box. `props.tab` (the browser tab's id; default the node's id), `props.url` (where a new tab starts; later navigation is `browser.navigate`), `props.radius`. A tab keeps its page while it isn't drawn (it is hidden) until `browser.close`. The page is above everything the app draws, so don't draw it under an open menu or dialog. Pages' state is `.browser.tabs[id]` {url, title, loading, progress, back, forward, zoom, shown}; `.browser.focused` is the tab whose page has the keyboard. Keys go to the page except the app's own chords (any with ⌃ and another modifier, ⌘T W L R N [ ] , 1…9, and settings `browser.reserved_keys`). Events for scripts: browser.focused / browser.blurred {tab}, browser.new_window {tab, url}, browser.dialog {tab, kind, message}."),
     ("diff", "The built-in diff of a worktree: a file list beside the changes. `props.path` (default the selected worktree), `props.base` (default `state.diff_base`: uncommitted | branch). Click a file to jump, a file header to collapse, a line number to open it in the editor. Look: settings `diff`."),
     ("resize_handle", "A drag handle that sets a numeric state value. `props.state` (key), `props.axis` x|y, `props.min` (80), `props.max` (2000), `props.default` (300, the size while the state is unset), `props.invert` (bool, for handles on the far edge). `on.double_click` works on it (e.g. a state.set back to a size)."),
-    ("(every node)", "Besides `type`, `props`, `style`, `children`: `id` (stable identity; listed in inspect.json `layout`), `for`/`as`/`key`, `if`, `on` (events: click, double_click, mouse_down, mouse_up, right_click, hover_start, hover_end, scroll (`.dx`/`.dy` added to the action), key ({KEY: action} or [{key, do}], while focused), focus, blur, click_outside, drop, drop_item, change, submit), `focusable` (true: takes keyboard focus; Enter/Space click it, Tab moves on; `.focused_node` is the focused node's id), `menu` (entries) with `menu_on` (right_click (default) | click), `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer` (top | above | a number: paint above lower layers), `occlude`, `selection_root` (true: text selection and ⌘C stay inside this node: a drag from its text never takes in text outside it; `transcript`, `terminal` and selectable `markdown` nodes are roots on their own; the innermost root wins; inspect.json `ui.selection.root` names the one a selection is in), `animate`, `motion`, `transition`, `region` (true: drawn as its own cached view, again only when what its expressions read changes or an animation inside it asks; a big area that changes on its own (a list, the transcript, a panel) as a region keeps the rest of the window still. Its size comes from its style, or its content's along its parent's direction; regions inside a region that redraws redraw with it)."),
+    ("(every node)", "Besides `type`, `props`, `style`, `children`: `id` (stable identity; listed in inspect.json `layout`), `for`/`as`/`key`, `if`, `on` (events: click, double_click, mouse_down, mouse_up, right_click, hover_start, hover_end, scroll (`.dx`/`.dy` added to the action), key ({KEY: action} or [{key, do}], while focused), focus, blur, click_outside, drop, drop_item, change, submit), `focusable` (true: takes keyboard focus; Enter/Space click it, Tab moves on; `.focused_node` is the focused node's id), `menu` (entries) with `menu_on` (right_click (default) | click), `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer` (top | above | a number: paint above lower layers), `occlude`, `wheel` (contain: wheel and trackpad scrolling that reaches this node's edge stops here instead of scrolling a scroll view around it, like CSS `overscroll-behavior: contain`), `selection_root` (true: text selection and ⌘C stay inside this node: a drag from its text never takes in text outside it; `transcript`, `terminal` and selectable `markdown` nodes are roots on their own; the innermost root wins; inspect.json `ui.selection.root` names the one a selection is in), `animate`, `motion`, `transition`, `region` (true: drawn as its own cached view, again only when what its expressions read changes or an animation inside it asks; a big area that changes on its own (a list, the transcript, a panel) as a region keeps the rest of the window still. Its size comes from its style, or its content's along its parent's direction; regions inside a region that redraws redraw with it)."),
     ("<Component>", "Any name under `components`; its `props` are available inside as `.props`. `style` merges into its root's, and `id`, `on`, `menu`, `tooltip`, `drag`, `drop_key`, `drop_zones`, `layer`, `animate`, `motion` and `transition` set on the use replace its root's."),
 ];
 
@@ -346,7 +347,7 @@ impl Workspace {
         let content: Vec<AnyElement> = match kind.as_str() {
             "text" if props.get("selectable").and_then(Value::as_bool) == Some(true) => {
                 let text = markdown_escape(&value_text(props.get("text").unwrap_or(&Value::Null)));
-                vec![TextView::markdown(SharedString::from(format!("{id}:text")), text).selectable(true).into_any_element()]
+                vec![TextView::markdown(SharedString::from(format!("{id}:text")), text).selectable(true).on_link_click(crate::workspace::on_markdown_link).into_any_element()]
             }
             "text" => vec![value_text(props.get("text").unwrap_or(&Value::Null)).into_any_element()],
             "icon" => {
@@ -438,6 +439,15 @@ impl Workspace {
                 }
                 term.map(|t| selection_root(&id, div().size_full().child(t).into_any_element())).into_iter().collect()
             }
+            "webview" => {
+                // props: tab (the browser tab's id; default this node's id), url (where a new tab starts),
+                // radius. The page is a native view over this box: see browser.* actions and `.browser`.
+                let tab = props.get("tab").map(value_text).filter(|t| !t.is_empty()).unwrap_or_else(|| id.clone());
+                let url = props.get("url").map(value_text).filter(|u| !u.is_empty()).unwrap_or_else(|| "about:blank".into());
+                let radius = props.get("radius").and_then(Value::as_f64).unwrap_or(0.) as f32;
+                let search = self.settings.text_at("browser.search", "https://www.google.com/search?q={q}");
+                vec![crate::webview::element(super::region::owner(), tab, crate::webview::address(&url, &search), radius, props.get("bottom_corners").and_then(Value::as_bool).unwrap_or(false))]
+            }
             "diff" => vec![self.diff_view(&props, window, cx)],
             "attachments" => {
                 let chat = props.get("chat").and_then(Value::as_str).map(str::to_string).or_else(|| self.current_chat().map(|c| c.id.clone()));
@@ -465,6 +475,11 @@ impl Workspace {
         if kind == "input" {
             // Clicks in a field are for the field, not a drag or click handler around it.
             el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        }
+        if obj.get("wheel").and_then(Value::as_str) == Some("contain") {
+            // `"wheel": "contain"`: the wheel stays inside this node. What's in it (a transcript, a field) scrolls
+            // first; whatever reaches its edge stops here instead of scrolling a scroll view around it.
+            el = el.on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         }
         if virtual_list {
             el = el.overflow_hidden();
@@ -573,7 +588,8 @@ impl Workspace {
             });
         }
         let mut keyboard_click: Option<Value> = None;
-        let menu_on_click = obj.get("menu_on").and_then(Value::as_str) == Some("click") && obj.get("menu").is_some_and(Value::is_array);
+        let native_menu = obj.get("menu_on").and_then(Value::as_str) == Some("native_click");
+        let menu_on_click = (native_menu || obj.get("menu_on").and_then(Value::as_str) == Some("click")) && obj.get("menu").is_some_and(Value::is_array);
         if let Some(Value::Object(on)) = obj.get("on") {
             let get = |k: &str| on.get(k).map(|a| self.exprs.resolve_action(a, ctx));
             let (click, double, down, drop) = (get("click"), get("double_click"), get("mouse_down"), get("drop"));
@@ -795,6 +811,25 @@ impl Workspace {
             let (spec, menu_ctx, mid) = (menu.clone(), ctx.clone(), id.clone());
             el = el.cursor_pointer().on_click(cx.listener(move |ws, e: &ClickEvent, window, cx| {
                 let at = ws.motion.borrow().bounds.get(&mid).map(|b| point(px(b[0]), px(b[1] + b[3]))).unwrap_or(e.position());
+                if native_menu {
+                    let entries = ws.menu_entries(&spec, &menu_ctx);
+                    let rows: Option<Vec<_>> = entries.iter().map(|entry| match entry {
+                        MenuEntry::Item { label, checked, disabled, .. } => Some(crate::webview::popup::Row {
+                            label: label.clone(), checked: checked.unwrap_or(false), disabled: *disabled,
+                        }),
+                        _ => None,
+                    }).collect();
+                    if let Some(rx) = rows.and_then(|rows| crate::webview::popup::open(window, at, &rows)) {
+                        cx.spawn_in(window, async move |this, cx| {
+                            if let Ok(index) = rx.recv_async().await {
+                                if let Some(MenuEntry::Item { action, disabled: false, .. }) = entries.get(index) {
+                                    let _ = this.update_in(cx, |ws, window, cx| ws.run_action(action, window, cx));
+                                }
+                            }
+                        }).detach();
+                        return;
+                    }
+                }
                 super::drive::toggle_menu(ws, &mid, &spec, &menu_ctx, at, window, cx);
             }));
         }

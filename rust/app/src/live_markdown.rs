@@ -407,10 +407,58 @@ pub fn edit(old: &str, new: &str) -> (usize, usize, usize) {
     (p, old.len() - q, new.len() - q)
 }
 
+/// Option-arrow skips whitespace like native word motion, then crosses one
+/// pasted image, including its hidden backticks. Leave other words to GPUI.
+pub fn image_word_target(text: &str, caret: usize, right: bool) -> Option<usize> {
+    static IMAGE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"`\[Image #[0-9]+\]`").unwrap());
+    let at = if right {
+        text.len() - text.get(caret..)?.trim_start().len()
+    } else {
+        text.get(..caret)?.trim_end().len()
+    };
+    IMAGE.find_iter(text).find_map(|m| {
+        if right && m.start() <= at && at < m.end() {
+            Some(m.end())
+        } else if !right && m.start() < at && at <= m.end() {
+            Some(m.start())
+        } else {
+            None
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{edit, parse, shift, Kind};
     use std::collections::HashSet;
+
+    #[test]
+    fn option_arrow_crosses_one_image_including_hidden_markers() {
+        let prefix = "café 🐢";
+        let image = "`[Image #12]`";
+        let text = format!("{prefix} {image} {image} tail");
+        let start = prefix.len() + 1;
+        let end = start + image.len();
+        for pos in start..end {
+            assert_eq!(super::image_word_target(&text, pos, true), Some(end));
+            assert_eq!(super::image_word_target(&text, pos + 1, false), Some(start));
+        }
+        assert_eq!(super::image_word_target(&text, prefix.len(), true), Some(end));
+        assert_eq!(super::image_word_target(&text, end + 1, false), Some(start));
+        assert_eq!(super::image_word_target(&text, end, true), Some(end + 1 + image.len()));
+        assert_eq!(super::image_word_target(&text, start, false), None);
+        assert_eq!(super::image_word_target(&text, 0, true), None);
+        assert_eq!(super::image_word_target(&text, text.len(), false), None);
+    }
+
+    #[test]
+    fn ordinary_code_and_partial_markers_use_normal_word_motion() {
+        for text in ["`two words`", "[Image #1]", "`[Image #1]", "`[Image #x]`"] {
+            assert_eq!(super::image_word_target(text, 0, true), None);
+            assert_eq!(super::image_word_target(text, text.len(), false), None);
+        }
+    }
 
     fn kinds(text: &str, literal: &[usize]) -> Vec<(String, Kind)> {
         let lit: HashSet<usize> = literal.iter().copied().collect();

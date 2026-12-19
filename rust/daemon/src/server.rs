@@ -57,6 +57,7 @@ struct Shared {
     next_term: AtomicU64,
     sdk: Arc<sdk::Sdk>,
     selections: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    clearing: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Shared {
@@ -95,6 +96,7 @@ pub fn run() -> anyhow::Result<()> {
         next_term: AtomicU64::new(1),
         sdk,
         selections: Mutex::new(HashMap::new()),
+        clearing: Mutex::new(Default::default()),
     });
     for e in db::latest_per_session(&conn) {
         shared.apply_event(&e);
@@ -225,7 +227,18 @@ fn model_loop(shared: &Arc<Shared>) {
         return;
     }
     let states = shared.states.lock().unwrap().clone();
+    // Keep the tile in place until its replacement session is ready. Other chats
+    // continue to update, including while a provider is slow to initialize.
+    let mut clearing = shared.clearing.lock().unwrap().clone();
     let mut next = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst), &shared.sdk.snapshots());
+    clearing.extend(shared.clearing.lock().unwrap().iter().cloned());
+    if !clearing.is_empty() {
+        if let Some(old) = shared.model.lock().unwrap().as_ref() {
+            for c in next.chats.iter_mut().filter(|c| clearing.contains(&c.id)) {
+                if let Some(previous) = old.chats.iter().find(|p| p.id == c.id) { *c = previous.clone(); }
+            }
+        }
+    }
     if let Ok(db) = db::open() {
         if config::get("inbox_post_waiting").and_then(|v| v.as_bool()).unwrap_or(true) {
             let before = shared.model.lock().unwrap().as_ref().map(|m| m.chats.iter().map(|c| (c.id.clone(), c.state.clone())).collect::<HashMap<_, _>>());
@@ -822,6 +835,11 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             if request["subtype"] == "import_context" {
                 return selection::import(shared, &chat_id, &request);
             }
+            if request["subtype"] == "clear_context" {
+                let lock = selection::lock(shared, &chat_id);
+                let _guard = lock.lock().unwrap();
+                return selection::clear(shared, &chat_id);
+            }
             if request["subtype"] == "select_model" {
                 return selection::select(shared, &chat_id, &request);
             }
@@ -897,6 +915,13 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             let mut attempted = false;
             let mut acknowledged = false;
             let result = (|| -> Result<Value, String> {
+            // Script/CLI sends share the same reset as the composer. Never hand the
+            // command to the new model, even with a pending cross-provider handoff.
+            if text.trim() == "/clear" && registry_chat(&chat_id).as_ref().is_some_and(is_sdk) {
+                let result = selection::clear(shared, &chat_id)?;
+                acknowledged = true;
+                return Ok(result);
+            }
             selection::apply(shared, &chat_id)?;
             let (text, context) = selection::message(&chat_id, &text)?;
             // Pasted as one bracketed paste, then Enter: Claude Code sees exactly where the paste ends, so
@@ -904,6 +929,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             let target = format!("={}:", util::chat_session(&chat_id));
             let ok = |args: &[&str]| util::run("tmux", args, &[], None, util::tmux_wait() * 2).ok;
             let chat = registry_chat(&chat_id);
+            if let Some(c) = &chat { receipt.set_generation(&c["context_generation"]); }
             let kind = chat.as_ref().map(agents::of).unwrap_or_else(|| "claude".into());
             if chat.as_ref().is_some_and(is_sdk) || (chat.as_ref().is_some_and(starts_sdk) && config::flag("send_resumes", true)) {
                 // A slash command that picks a model (what a /model line meant in the TUI) is a control request.

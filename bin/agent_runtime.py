@@ -46,7 +46,9 @@ def runtime(chat_id, **overrides):
     provider = chat.get('agent', overrides.get('agent', 'claude'))
     transport = chat.get('transport', overrides.get('transport', 'sdk'))
     role = role_for(directory)
-    tools = ['turtwig_runtime', 'turtwig_inspect', 'turtwig_history', 'turtwig_problems', 'turtwig_find_actions', 'turtwig_delivery']
+    tools = ['turtwig_runtime', 'turtwig_companions', 'turtwig_inspect', 'turtwig_history', 'turtwig_problems', 'turtwig_find_actions', 'turtwig_delivery',
+             'turtwig_browser_tabs', 'turtwig_browser_open', 'turtwig_browser_navigate', 'turtwig_browser_close', 'turtwig_browser_read',
+             'turtwig_browser_screenshot', 'turtwig_browser_click', 'turtwig_browser_type', 'turtwig_browser_eval']
     if role == 'designer' and os.environ.get('TURTWIG_TOOL_READ_ONLY') != '1':
         tools += ['turtwig_settings_set', 'turtwig_ui', 'turtwig_build']
     return {
@@ -74,6 +76,7 @@ def instructions(chat_id, directory, agent='claude'):
         f'Turtwig source: {json.dumps(str(ROOT))}. Live settings: {json.dumps(str(settings_dir()))}.',
         'Use turtwig_runtime for current model, effort, workspace, and capabilities; models can change during a conversation.',
         'Use Turtwig tools for fresh inspection, problems, and paginated conversation history. Use ordinary coding tools for project work.',
+        "For anything that needs a web browser (checking a page or dev server you are building, walking a web app, reading a site), use the turtwig_browser_* tools: pages open as tabs in your own group in Turtwig's browser tile, where the user sees them when your tile is selected, and they never touch the user's mouse, keyboard or Chrome. Only if those tools are unavailable or fail, fall back to the native Google Chrome app through Computer Use when available and permitted. Respect app denials. Distinguish a missing browser host from app consent, macOS permissions and connector authentication.",
         f'For Turtwig screenshots use {ROOT}/bin/abx shot OUTPUT.png or app.snapshot. Never use macOS screencapture for Turtwig or retry with desktop capture on failure. Use ui.keystroke for Turtwig instead of System Events.',
         f'Before using shell tools for a requested desktop capture on macOS, run {ROOT}/bin/abx screen-access in the same context. If unavailable, stop that capture without prompting or retrying. This check does not apply to Turtwig app.snapshot.',
         'Discover action documentation with turtwig_find_actions rather than guessing API names.',

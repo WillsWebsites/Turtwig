@@ -1,4 +1,4 @@
-/*! The built-in baseline: Jarron's settings, scripts and UI state (`user-settings/` in the repo), embedded
+/*! The built-in baseline: portable settings, scripts and UI state (`user-settings/` in the repo), embedded
 at build time and seeded into the settings folder on first launch. A file already there is never overwritten;
 "Reset to Turtwig baseline" backs the folder up and seeds again. */
 
@@ -9,6 +9,13 @@ include!(concat!(env!("OUT_DIR"), "/baseline_files.rs"));
 
 /** The three things the baseline seeds, relative to the settings folder. */
 pub const PARTS: [&str; 3] = ["settings.jsonc", "scripts", "ui-state.json"];
+
+const ASSETS: &[(&str, &str)] = &[
+    ("provider-openai.svg", include_str!("../../../user-settings/provider-openai.svg")),
+    ("provider-anthropic.svg", include_str!("../../../user-settings/provider-anthropic.svg")),
+    ("claude-usage.py", include_str!("../../../user-settings/claude-usage.py")),
+    ("poimandres-storm.json", include_str!("../../../user-settings/poimandres-storm.json")),
+];
 
 /** Text made portable: a hard-coded Mac home folder (`/Users/NAME`) becomes `~`, which the app expands. */
 pub fn portable_text(text: &str) -> String {
@@ -87,6 +94,13 @@ pub fn seed(dir: &Path) -> std::io::Result<Vec<String>> {
         std::fs::write(&settings, portable_text(BASELINE_SETTINGS))?;
         wrote.push("settings.jsonc".into());
     }
+    for &(name, text) in ASSETS {
+        let path = dir.join(name);
+        if !path.exists() {
+            std::fs::write(path, text)?;
+            wrote.push(name.to_string());
+        }
+    }
     for (name, text) in BASELINE_SCRIPTS {
         let p = dir.join("scripts").join(name);
         if !p.exists() {
@@ -156,7 +170,16 @@ mod tests {
         for part in PARTS {
             assert!(dir.join(part).exists(), "{part}");
         }
-        assert!(dir.join("scripts/tiles.rs").exists());
+        for script in ["tiles", "browser", "file_drawer", "model_keys", "sidebar"] {
+            assert!(dir.join(format!("scripts/{script}.rs")).exists());
+        }
+        for &(name, text) in ASSETS {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text);
+        }
+        let config: Value = serde_json_lenient::from_str(BASELINE_SETTINGS).unwrap();
+        assert!(config["components"]["ClosedChats"].is_object());
+        assert_eq!(config["hosts"]["box"]["connection"]["enabled"], false);
+        assert_eq!(config["daemon"]["auto_approve_mcp"]["modes"], serde_json::json!([]));
         assert!(seed(&dir).unwrap().is_empty(), "a second seed writes nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -181,7 +204,9 @@ mod tests {
             assert!(!std::fs::read_to_string(dir.join(part)).unwrap().contains("/Users/"), "{part}");
         }
         for (name, _) in BASELINE_SCRIPTS {
-            assert!(!std::fs::read_to_string(dir.join("scripts").join(name)).unwrap().contains("/Users/"), "{name}");
+            // A file viewer may check for the generic macOS home prefix.
+            let script = std::fs::read_to_string(dir.join("scripts").join(name)).unwrap();
+            assert!(!script.replace("/Users/\"", "").contains("/Users/"), "{name}");
         }
         assert_eq!(portable_text("cd /Users/jarron.conover/redo && ls \"/Users/x/y\""), "cd ~/redo && ls \"~/y\"");
         let _ = std::fs::remove_dir_all(&dir);

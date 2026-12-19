@@ -1,6 +1,7 @@
 /*! The window's state: the daemon connection, the model, selection, UI state, transcripts, composers,
 and terminals. What it looks like and does comes entirely from settings (see `ui`). */
 
+mod companions;
 use crate::remote::{Incoming, Remote, RemoteGuard};
 use crate::settings::{self, parse_color, Settings};
 use crate::terminal::TerminalView;
@@ -25,6 +26,52 @@ actions!(agent_box, [Quit, OpenSettings, Palette]);
 #[action(namespace = agent_box, no_json)]
 pub struct MenuBarItem {
     pub id: String,
+}
+
+/** `chat.link_routes`: links (in Markdown the app draws) that run an action instead of opening the browser.
+Each route is `{match: <regex>, do: <action>}`; the action gets `url` and the regex's named groups as
+arguments. ⌘-click always opens the browser. Compiled once per settings load. */
+static LINK_ROUTES: std::sync::Mutex<Vec<(regex::Regex, Value)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn set_link_routes(routes: Option<&Value>) {
+    let compiled = routes
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|r| Some((regex::Regex::new(r.get("match")?.as_str()?).ok()?, r.get("do")?.clone()))).collect())
+        .unwrap_or_default();
+    *LINK_ROUTES.lock().unwrap() = compiled;
+}
+
+/** The action a click on `url` runs (a `chat.link_routes` match), if any. */
+pub(crate) fn link_route(url: &str) -> Option<Value> {
+    let routes = LINK_ROUTES.lock().unwrap();
+    routes.iter().find_map(|(re, action)| {
+        let caps = re.captures(url)?;
+        let mut a = match action {
+            Value::String(name) => serde_json::json!({ "do": name }),
+            other => other.clone(),
+        };
+        a["url"] = Value::String(url.to_string());
+        for name in re.capture_names().flatten() {
+            if let Some(m) = caps.name(name) {
+                a[name] = Value::String(m.as_str().to_string());
+            }
+        }
+        Some(a)
+    })
+}
+
+/** What a link click in drawn Markdown does: a routed action (through the menu-item path, so it runs in the
+workspace) or the browser. */
+pub(crate) fn on_markdown_link(url: &SharedString, e: &ClickEvent, window: &mut Window, cx: &mut App) {
+    let routed = if e.modifiers().platform { None } else { link_route(url) };
+    match routed {
+        Some(action) => {
+            let id = format!("link:{url}");
+            MENU_ACTIONS.with(|a| a.borrow_mut().insert(id.clone(), action));
+            window.dispatch_action(Box::new(MenuBarItem { id }), cx);
+        }
+        None => cx.open_url(url),
+    }
 }
 
 thread_local! {
@@ -169,6 +216,10 @@ pub fn apply_appearance(settings: &Settings, os: WindowAppearance, cx: &mut App)
         _ => gpui_kit::component::ThemeMode::Dark,
     };
     gpui_kit::component::Theme::change(mode, None, cx);
+    // `theme.text_selection`: the highlight behind selected text (the kit's blue when unset).
+    if let Some(c) = settings.theme.get("text_selection").and_then(|v| crate::ui::style::color(v, &settings.theme)) {
+        gpui_kit::base::Theme::global_mut(cx).tokens.colors.selection = c;
+    }
 }
 
 pub struct Drag {
@@ -261,6 +312,7 @@ pub struct Workspace {
     drafts_saved: String,
     /** Chats sent a message in the last few seconds whose hook hasn't said they're working yet. */
     just_sent: HashMap<String, std::time::Instant>,
+    clearing: HashSet<String>,
     /** Where you've been, browser-style: (worktree, chat) visits and the one showing now. */
     nav: Vec<(String, Option<String>)>,
     /** Recent notices of every kind (in-window, banners, sounds): {at, kind, text, title?}. */
@@ -272,10 +324,14 @@ pub struct Workspace {
     pub(crate) palette_open: bool,
     /** Where typing goes this frame (`focus_area`), as `.app.focus_area`. */
     focus_now: &'static str,
+    /** The tile whose message box or terminal has the keyboard (`.app.focus_tile`): a chat's id, or "term:<id>". */
+    focus_tile_now: Option<String>,
     /** ⌘ is down this frame, as `.app.cmd_held` (settings show shortcut hints while it is). */
     cmd_held: bool,
     /** ⌥ alone is down (no ⌘ or ⌃), as `.app.alt_held` (tiles show their ⌥ jump keys while it is). */
     alt_held: bool,
+    /** ⌃⇧ are down (no ⌘ or ⌥), as `.app.ctrl_shift_held` (tiles show their ⌃⇧ jump keys while they are). */
+    ctrl_shift_held: bool,
     nav_at: usize,
     nav_jumping: bool,
     /** This view, for click handlers built without a `cx` (message actions). */
@@ -327,6 +383,7 @@ pub struct Workspace {
     pub(crate) confirm: Option<Value>,
     /** Worktree a `chat.new` is starting in, for a placeholder tab until the chat shows up. */
     pub(crate) starting: Option<String>,
+    board_timer: Option<Task<()>>,
     pub(crate) transcripts: HashMap<String, Transcript>,
     watching: HashSet<String>,
     pub(crate) composers: HashMap<String, Entity<TextareaState>>,
@@ -400,6 +457,8 @@ pub struct Workspace {
     pub(crate) anim_epoch: std::time::Instant,
     /** Each chat's transcript list: only the rows on screen are built and laid out. */
     pub(crate) lists: HashMap<String, TranscriptList>,
+    /** `chat.scroll` key repeats: the chat, when the last step came, and how many came in a row (speeds it up). */
+    pub(crate) scroll_streak: Option<(String, std::time::Instant, u32)>,
     /** Virtual `scroll` nodes by id: list state, row keys, and each row's (node, context, path). */
     #[allow(clippy::type_complexity)]
     pub(crate) virtual_lists: HashMap<String, (ListState, Vec<String>, std::rc::Rc<Vec<(Value, jaq_json::Val, String)>>)>,
@@ -413,6 +472,9 @@ pub struct Workspace {
     pub(crate) menus_last: Vec<(String, String, std::rc::Rc<Vec<Value>>, jaq_json::Val)>,
     pub(crate) scripts: Option<crate::script::Scripts>,
     pub(crate) script_data: Map<String, Value>,
+    /** The browser tabs' pages as last read (`.browser`), and `then` actions waiting on a page's answer. */
+    pub(crate) browser_state: Value,
+    pub(crate) browser_waits: HashMap<u64, Value>,
     script_timers: HashMap<u64, Task<()>>,
     pub(crate) ctx_rev: u64,
     ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<str>)>,
@@ -493,6 +555,7 @@ impl Workspace {
         };
         crate::ui::docs::write_reference();
         crate::transcript::set_options(&settings.chat);
+        set_link_routes(settings.chat.get("link_routes"));
         set_upload_options(&settings);
         crate::designer::configure(&settings.designer, &crate::behavior::path_env(&settings.strings("app.path", DEFAULT_PATH), &std::env::var("HOME").unwrap_or_default()));
         let watch = Self::watch_settings(window, cx);
@@ -553,6 +616,13 @@ impl Workspace {
             let _ = cx.background_spawn(async move { std::process::Command::new("/bin/sh").arg("-c").arg(command).env("PATH", path).output() }).await;
             cx.background_executor().timer(Duration::from_secs(every)).await;
         });
+        // Browser tabs: what their pages show (address, title, loading) and report, read a few times a second.
+        let browser_loop = cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            if this.update_in(cx, |ws, window, cx| ws.poll_browser(window, cx)).is_err() {
+                break;
+            }
+        });
         let (designer_tx, designer_rx) = flume::unbounded();
         let designer_listen = cx.spawn(async move |this, cx| {
             while let Ok(out) = designer_rx.recv_async().await {
@@ -609,14 +679,17 @@ impl Workspace {
             drafts_loaded: std::fs::read_to_string(settings::dir().join("drafts.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             drafts_saved: String::new(),
             just_sent: HashMap::new(),
+            clearing: HashSet::new(),
             nav: vec![],
             notices: vec![],
             hooks: vec![],
             dialog: None,
             palette_open: false,
             focus_now: "",
+            focus_tile_now: None,
             cmd_held: false,
             alt_held: false,
+            ctrl_shift_held: false,
             nav_at: 0,
             nav_jumping: false,
             sub_chats: vec![],
@@ -707,6 +780,7 @@ impl Workspace {
             list_generations: HashMap::new(),
             anim_epoch: std::time::Instant::now(),
             lists: HashMap::new(),
+            scroll_streak: None,
             virtual_lists: HashMap::new(),
             // The log carries over a restart, so what happened just before one can still be read.
             activity: std::fs::read_to_string(settings::dir().join("activity.log")).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default(),
@@ -716,6 +790,8 @@ impl Workspace {
             menus_last: vec![],
             scripts: None,
             script_data: Map::new(),
+            browser_state: json!({"tabs": {}, "focused": null}),
+            browser_waits: HashMap::new(),
             script_timers: HashMap::new(),
             ctx_rev: 0,
             ctx_cache: None,
@@ -730,6 +806,7 @@ impl Workspace {
             worktree_index: Default::default(),
             orchestrator_memo: Default::default(),
             focused: true,
+            board_timer: None,
             pending_events: vec![("app.start".into(), Map::new())],
             pending_inbox_reads: HashMap::new(),
             pending_requests: vec![],
@@ -759,7 +836,7 @@ impl Workspace {
             diff_geom: Default::default(),
             diff_scroll: HashMap::new(),
             focus: cx.focus_handle(),
-            _tasks: [watch, env_push, designer_listen, usage_loop, update_loop].into_iter().chain(clicks).collect(),
+            _tasks: [watch, env_push, designer_listen, usage_loop, update_loop, browser_loop].into_iter().chain(clicks).collect(),
             _subscriptions: vec![],
             live_md: HashMap::new(),
             spelling: HashMap::new(),
@@ -777,6 +854,7 @@ impl Workspace {
                 return;
             }
             let key = match (k.key.as_str(), k.modifiers.modified(), k.modifiers.shift && !k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt) {
+                _ if matches!(pressed.as_str(), "alt-left" | "alt-right") => pressed.as_str(),
                 ("backspace" | "left" | "right", false, _) => k.key.as_str(),
                 ("enter", _, true) => "newline",
                 ("tab", false, _) => "tab",
@@ -854,6 +932,24 @@ impl Workspace {
         self.merge_models();
     }
 
+    fn remember_window(&self, window: &Window, cx: &App) {
+        if self.settings.get("window.remember_frame").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        let Some(display) = window.display(cx) else { return };
+        let b = window.window_bounds().get_bounds();
+        if b.size.width < px(200.) || b.size.height < px(150.) {
+            return;
+        }
+        let frame = json!({
+            "display_uuid": display.uuid().ok().map(|id| id.to_string()),
+            "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
+            "width": f32::from(b.size.width), "height": f32::from(b.size.height),
+            "fullscreen": window.is_fullscreen()
+        });
+        let _ = std::fs::write(settings::dir().join("window.json"), frame.to_string());
+    }
+
     /** Window-level behavior from settings `window`: focus and blur events, the remembered frame,
     following the system's appearance, and what closing the window does. */
     fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -867,13 +963,14 @@ impl Workspace {
                 cx.notify();
             }
         });
-        let bounds = cx.observe_window_bounds(window, |ws, window, _| {
-            if ws.settings.get("window.remember_frame").and_then(Value::as_bool) == Some(false) {
-                return;
-            }
-            let b = window.bounds();
-            let frame = json!({"x": f32::from(b.origin.x), "y": f32::from(b.origin.y), "width": f32::from(b.size.width), "height": f32::from(b.size.height), "fullscreen": window.is_fullscreen()});
-            let _ = std::fs::write(settings::dir().join("window.json"), frame.to_string());
+        let bounds = cx.observe_window_bounds(window, |ws, window, cx| {
+            fit_to_display(window, cx);
+            ws.remember_window(window, cx);
+        });
+        // AppKit may report the move before the display change, even when
+        // both displays have identical dimensions and scale.
+        let display = cx.observe_window_display(window, |ws, window, cx| {
+            ws.remember_window(window, cx);
         });
         let appearance = cx.observe_window_appearance(window, |ws, window, cx| {
             if ws.settings.get("window.appearance").and_then(Value::as_str) == Some("system") {
@@ -882,9 +979,11 @@ impl Workspace {
                 cx.notify();
             }
         });
-        self._subscriptions.extend([activation, bounds, appearance]);
+        self._subscriptions.extend([activation, bounds, display, appearance]);
+        // A frame remembered from a bigger display (a monitor since unplugged) is cut to this one at launch.
+        fit_to_display(window, cx);
         let view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             let what = view.upgrade().map(|v| v.read(cx).settings.text_at("window.on_close", "close")).unwrap_or_else(|| "close".into());
             match what.as_str() {
                 "hide" => {
@@ -896,7 +995,10 @@ impl Workspace {
                     true
                 }
                 "keep" => false,
-                _ => true,
+                _ => {
+                    crate::webview::detached::dock(window);
+                    true
+                },
             }
         });
     }
@@ -1633,6 +1735,7 @@ impl Workspace {
                 self.settings_base = None;
                 self.settings_val = self.settings_context();
                 crate::transcript::set_options(&self.settings.chat);
+                set_link_routes(self.settings.chat.get("link_routes"));
                 set_upload_options(&self.settings);
                 crate::designer::configure(&self.settings.designer, &self.path_env());
                 self.configure_usage();
@@ -1970,6 +2073,11 @@ impl Workspace {
                 let before: HashMap<String, String> = self.model.chats.iter().map(|c| (c.id.clone(), c.state.clone())).collect();
                 let unbacked = no_backup(&m).map(str::to_string);
                 let was_unbacked = self.models.get(host).and_then(no_backup).is_some();
+                // Provider switches also change session IDs, but only /clear drops
+                // the visible transcript. The generation survives a reconnect.
+                let cleared: Vec<_> = m.chats.iter().filter(|c| c.context_generation.is_some()
+                    && self.chat(&c.id).is_some_and(|old| old.context_generation != c.context_generation))
+                    .map(|c| c.id.clone()).collect();
                 let old = self.models.insert(host.to_string(), m);
                 self.last_seen.insert(host.to_string(), now_secs());
                 self.cache_model(host, false);
@@ -1977,6 +2085,16 @@ impl Workspace {
                     self.toast(format!("{host}: {e}"), window, cx);
                 }
                 self.merge_models();
+                for id in cleared {
+                    self.watching.remove(&id);
+                    self.transcripts.remove(&id);
+                    self.lists.remove(&id);
+                    self.loading_earlier.remove(&id);
+                    self.just_sent.remove(&id);
+                    self.queue_sent.remove(&id);
+                    self.board_changed(&id, cx);
+                    self.notify_transcript(&id, cx);
+                }
                 self.bridge_sdk_script_data();
                 self.drop_screens(window, cx);
                 if let Some(old) = old {
@@ -1990,6 +2108,9 @@ impl Workspace {
                 }
                 if !before.is_empty() {
                     self.fire_chat_events(&before, window, cx);
+                    if let Some(id) = self.state.get("companions").and_then(Value::as_object).and_then(|links| links.keys().find(|id| before.get(*id).map(String::as_str) != self.chat(id).map(|c| c.state.as_str())).cloned()) {
+                        self.board_changed(&id, cx);
+                    }
                     self.flush_queue(window, cx);
                 }
                 self.pending_events.push(("model".into(), [("host".to_string(), json!(host))].into_iter().collect()));
@@ -2040,6 +2161,12 @@ impl Workspace {
                     Item::User { text } => Some(json!({"kind": "user", "text": text})),
                     _ => None,
                 }).collect();
+                if !new.is_empty() || t.items.iter().skip(had).any(|item| companions::edited(item).is_some()) {
+                    self.board_changed(&chat_id,cx);
+                }
+                if let Some(warning) = self.companion_overlap(&chat_id, had) {
+                    self.toast(warning, window, cx);
+                }
                 let chat = if new.is_empty() { Value::Null } else { self.chat(&chat_id).map(|c| self.chat_json(c)).unwrap_or_else(|| json!({"id": chat_id})) };
                 for message in new {
                     self.pending_events.push(("chat.message".into(), [("chat".to_string(), chat.clone()), ("message".to_string(), message)].into_iter().collect()));
@@ -2562,7 +2689,9 @@ impl Workspace {
         if *self.sidebar_order_written.borrow() == text {
             return;
         }
-        let path = std::path::PathBuf::from(crate::script::expand("~/.agent-box/sidebar-order.json"));
+        // AGENT_BOX_HOME: a separate instance (Turtwig Dev) keeps its own, so it never reorders the phone's list.
+        let home = std::env::var("AGENT_BOX_HOME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| crate::script::expand("~/.agent-box"));
+        let path = std::path::PathBuf::from(home).join("sidebar-order.json");
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
             *self.sidebar_order_written.borrow_mut() = text;
@@ -2848,8 +2977,10 @@ impl Workspace {
                     "values": d.view.then(|| (0..d.labels.len()).map(|i| self.state.get(&format!("dialog_field:{i}")).map(crate::ui::render::value_text).unwrap_or_default()).collect::<Vec<_>>())})),
                 "palette_open": self.palette_open,
                 "focus_area": self.focus_now,
+                "focus_tile": self.focus_tile_now,
                 "cmd_held": self.cmd_held,
                 "alt_held": self.alt_held,
+                "ctrl_shift_held": self.ctrl_shift_held,
                 "nav": {"back": self.can_navigate(-1), "forward": self.can_navigate(1), "at": self.nav_at,
                         "visits": self.nav.iter().map(|(w, c)| json!({"worktree": w, "chat": c})).collect::<Vec<_>>()},
                 "dragging": self.dragging,
@@ -2864,6 +2995,7 @@ impl Workspace {
             "now": now,
             "usage": usage,
             "data": self.script_data,
+            "browser": self.browser_state,
             "designer": {
                 "working": self.designer.working,
                 "model": crate::designer::model(),
@@ -3184,6 +3316,7 @@ impl Workspace {
         }
         let Some(host) = self.chat(chat_id).map(|c| c.host.clone()) else { return };
         self.watching.insert(chat_id.to_string());
+        let generation = self.chat(chat_id).and_then(|c| c.context_generation.clone());
         let from = self.transcripts.get(chat_id).map(|t| t.lines).unwrap_or(0);
         let remote = self.route(&Call::TranscriptUnwatch { chat_id: chat_id.to_string() });
         let id = chat_id.to_string();
@@ -3201,8 +3334,10 @@ impl Workspace {
                 let entries = v["entries"].as_array().cloned().unwrap_or_default();
                 let start = v["from"].as_u64().unwrap_or(from as u64) as usize;
                 this.update(cx, |ws, cx| {
+                    if ws.chat(&id).is_some_and(|c| c.context_generation != generation) { return; }
                     let t = std::time::Instant::now();
                     ws.transcripts.entry(id.clone()).or_insert_with(|| crate::transcript::Transcript::for_chat(&id)).append(start, &entries);
+                    ws.board_changed(&id,cx);
                     ws.perf.borrow_mut().fetched(&id, fetched, t.elapsed(), entries.len());
                     if let Some(page) = rest.filter(|_| start > 0) {
                         // Over a slow link the rest waits a moment, and only if the chat's still shown,
@@ -3346,7 +3481,10 @@ impl Workspace {
         let Some(state) = self.composers.get(&chat).cloned() else { return };
         let text = state.read(cx).value().to_string();
         let cut = text.rfind(|c: char| c.is_whitespace()).map(|i| i + 1).unwrap_or(0);
-        let next = format!("{}{}{} ", &text[..cut], trigger, entry.name);
+        // `$` names a skill the way Codex writes it; Claude Code runs a skill as `/name`, so a Claude chat gets that.
+        let codex = self.chat(&chat).is_some_and(|c| c.agent == "codex");
+        let lead = if trigger == "$" && !codex { "/" } else { trigger.as_str() };
+        let next = format!("{}{}{} ", &text[..cut], lead, entry.name);
         state.update(cx, |s, cx| {
             s.set_value(next, window, cx);
             s.focus(window, cx);
@@ -3488,7 +3626,49 @@ impl Workspace {
         let styles = cfg.and_then(|c| c.get("styles")).and_then(Value::as_object).cloned().unwrap_or_default();
         let look = self.settings.chat.get("spellcheck").and_then(|s| s.get("style")).cloned().unwrap_or_else(|| json!({"underline": true, "wavy": true, "underline_color": "@danger"}));
         self.follow_spelling(id, &text, cx);
-        let marks = self.spelling.get(id).map(|(w, _, _)| w.iter().filter(|r| r.end <= text.len()).map(|r| (r.clone(), crate::live_markdown::style(&look, &self.settings.theme))).collect()).unwrap_or_default();
+        let mut marks: Vec<_> = self.spelling.get(id).map(|(w, _, _)| w.iter().filter(|r| r.end <= text.len()).map(|r| (r.clone(), crate::live_markdown::style(&look, &self.settings.theme))).collect()).unwrap_or_default();
+        // Use the same cached catalog as autocomplete; a path or unknown /word is not a skill.
+        let slash_entries = if text.split_whitespace().any(|word| word.starts_with('/') && word.len() > 1) {
+            let worktree = self.all_worktrees().into_iter().find(|w| w.chat_ids.iter().any(|c| c == id)).cloned();
+            let template = self.settings.text_at("chat.local_repo_path", "~/dev/{project}");
+            let local = worktree.as_ref().filter(|w| !self.is_local_host(&w.host)).map(|w| template.replace("{project}", &w.project).replace("{repo}", &w.repo));
+            let path = worktree.as_ref().map(|w| w.path.clone());
+            let key = format!("{}|{}", path.as_deref().unwrap_or(""), local.as_deref().unwrap_or(""));
+            let ttl = self.settings.num("chat.completion_cache_secs", 20.).max(0.1);
+            let (cached, refresh) = crate::completions::slash_colors(&key, ttl);
+            if refresh {
+                let chat_settings = (*self.settings.chat).clone();
+                let chat = id.to_string();
+                cx.spawn(async move |this, cx| {
+                    let entries = cx.background_spawn(async move {
+                        crate::completions::entries_for_chat(&chat_settings, "/", path.as_deref(), local.as_deref())
+                    }).await;
+                    let _ = this.update(cx, |ws, cx| {
+                        crate::completions::set_slash_colors(key, entries);
+                        ws.paint_composer(&chat, cx);
+                        cx.notify();
+                    });
+                }).detach();
+            }
+            cached
+        } else { Vec::new() };
+        // Keep references editable as ordinary text; color their trigger and name without
+        // replacing them with atomic tokens or changing what is sent to the provider.
+        for (start, word) in text.split_whitespace().scan(0, |offset, word| {
+            let start = text[*offset..].find(word)? + *offset;
+            *offset = start + word.len();
+            Some((start, word))
+        }) {
+            let color = match word.chars().next() {
+                Some('$') => "#c4a7ff",
+                Some('@') => "#8ecbff",
+                Some('/') if crate::completions::known_slash(word, &slash_entries) => "#8ed9b6",
+                _ => continue,
+            };
+            if word.len() > 1 {
+                marks.push((start..start + word.len(), crate::live_markdown::style(&json!({"color": color}), &self.settings.theme)));
+            }
+        }
         let decs = crate::live_markdown::decorations(&text, &literal, &styles, &self.settings.theme, marks);
         let decs = decs.into_iter().map(|(r, s)| TextDecoration::new(r, s)).collect();
         c.update(cx, |s, cx| s.set_text_decorations(decs, cx));
@@ -3630,6 +3810,12 @@ impl Workspace {
     Tab and Shift-Tab in a list nest its items a level in or out (the selected ones, or the caret's). */
     fn composer_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((id, c)) = self.composers.iter().find(|(_, c)| c.read(cx).focus_handle(cx).is_focused(window)).map(|(i, c)| (i.clone(), c.clone())) else { return false };
+        if matches!(key, "alt-left" | "alt-right") {
+            let input = c.read(cx);
+            let Some(to) = crate::live_markdown::image_word_target(&input.value(), input.cursor(), key == "alt-right") else { return false };
+            c.update(cx, |s, cx| s.set_selected_range(to..to, cx));
+            return true;
+        }
         if self.settings.chat.get("live_markdown").and_then(|c| c.get("enabled")).and_then(Value::as_bool) == Some(false) {
             return false;
         }
@@ -3887,6 +4073,11 @@ impl Workspace {
         let text: String = text.into();
         self.record_notice("toast", &text, None);
         if self.settings.get("notifications.show").and_then(Value::as_bool) != Some(false) {
+            // A browser page would cover the notification (it is above everything the app draws): then the
+            // message goes up over the pages instead.
+            if crate::webview::showing() && crate::webview::toast_over(&text, self.settings.num("notifications.over_page_secs", 7.)) {
+                return;
+            }
             let autohide = self.settings.get("notifications.autohide").and_then(Value::as_bool) != Some(false);
             window.push_notification(gpui_kit::component::notification::Notification::new().message(text).autohide(autohide), cx);
         }
@@ -3915,10 +4106,35 @@ impl Workspace {
     /** Sends a message (a stopped or closed chat resumes first). One that doesn't go through comes back
     out of the transcript into the queue, with a toast saying why. */
     pub(crate) fn send_chat(&mut self, id: &str, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if text.trim() == "/clear" && self.chat(id).is_some_and(|c| c.transport == "sdk") {
+            // A local control, never an echoed prompt, steering message or retryable draft.
+            if !self.clearing.insert(id.to_string()) { return; }
+            let id = id.to_string();
+            let call = Call::ChatControl { chat_id: id.clone(), request: json!({"subtype":"clear_context"}) };
+            let remote = self.route(&call);
+            cx.spawn_in(window, async move |this, cx| {
+                let result = remote.call(call).await;
+                this.update_in(cx, |ws, window, cx| {
+                    ws.clearing.remove(&id);
+                    let message = match result {
+                        Ok(v) if v["cleared"] == true => "Conversation cleared".to_string(),
+                        Ok(_) => "This host doesn't support clearing conversations yet.".to_string(),
+                        Err(e) => format!("Couldn't clear conversation: {e}"),
+                    };
+                    ws.toast(message, window, cx);
+                }).ok();
+            }).detach();
+            return;
+        }
+        let interjection = self.chat(id).is_some_and(|c| c.state == "working" && c.transport == "sdk" && c.capabilities["steering"] == true);
         self.just_sent.insert(id.to_string(), std::time::Instant::now());
         self.apply_just_sent();
+        // `chat.sent`: a message you sent (`.chat`, `.text`). `chat.message` can't stand in for it: your message
+        // shows at once as an echo that the file's copy later replaces in place, so it never arrives as new.
+        let chat = self.chat(id).map(|c| self.chat_json(c)).unwrap_or_else(|| json!({"id": id}));
+        self.pending_events.push(("chat.sent".into(), [("chat".to_string(), chat), ("text".to_string(), Value::String(text.clone()))].into_iter().collect()));
         self.transcripts.entry(id.to_string()).or_default().echo(&text);
-        let call = Call::ChatSend { chat_id: id.to_string(), text: text.clone(), delivery_id: Some(agent_box_protocol::delivery_id()) };
+        let call = Call::ChatSend { chat_id: id.to_string(), text: self.companion_message(id, &text), delivery_id: Some(agent_box_protocol::delivery_id()) };
         let remote = self.route(&call);
         let id = id.to_string();
         cx.spawn_in(window, async move |this, cx| {
@@ -3928,12 +4144,21 @@ impl Workspace {
                         t.unecho(&text);
                     }
                     ws.just_sent.remove(&id);
-                    if e.to_string().contains("DELIVERY_UNCERTAIN") {
-                        ws.pending_actions.push(json!({"do": "composer.set", "chat": id, "text": text}));
+                    if interjection || e.to_string().contains("DELIVERY_UNCERTAIN") {
+                        // Never auto-retry uncertain delivery or overwrite a newer draft.
+                        ws.ensure_composer(&id, window, cx);
+                        if let Some(c) = ws.composers.get(&id).cloned() {
+                            c.update(cx, |s, cx| {
+                                let draft = s.value().to_string();
+                                let restored = if draft.is_empty() { text } else { format!("{text}\n{draft}") };
+                                s.set_value(restored, window, cx);
+                            });
+                        }
                     } else {
                         ws.queued.entry(id.clone()).or_default().insert(0, text.clone());
                     }
                     ws.ctx_rev += 1;
+                    ws.notify_transcript(&id, cx);
                     let msg = ws.tr("send_failed", "Couldn't send: {why}", &[("why", &e.to_string())]);
                     ws.toast(msg, window, cx);
                 })
@@ -4308,9 +4533,54 @@ impl Workspace {
         }
     }
 
+    /** Reads the browser tabs' pages into `.browser`, passes on what they reported (events for scripts),
+    and runs the `then` of a `browser.eval` / `browser.snapshot` that has answered. */
+    pub(crate) fn poll_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::webview::any() && self.browser_waits.is_empty() && self.browser_state["tabs"].as_object().is_none_or(|t| t.is_empty()) {
+            return;
+        }
+        crate::webview::tick();
+        crate::webview::detached::sync(window, &self.state, &self.browser_state, |id| {
+            self.chat(id).map(|c| c.name.clone()).unwrap_or_else(|| "Agent".into())
+        });
+        let mut changed = false;
+        for (name, fields) in crate::webview::take_events() {
+            if name == "browser.result" {
+                let Some(then) = fields["request"].as_u64().and_then(|r| self.browser_waits.remove(&r)) else { continue };
+                let c = crate::ui::expr::with(&self.context(), vec![("input".into(), to_val(&fields["value"])), ("error".into(), to_val(&fields["error"]))]);
+                let next = self.exprs.resolve_action(&then, &c);
+                self.run_action(&next, window, cx);
+            } else {
+                let extra: Map<String, Value> = fields.as_object().cloned().unwrap_or_default();
+                self.pending_events.push((name, extra));
+                changed = true;
+            }
+        }
+        let keys: Vec<String> = self.settings.get("browser.reserved_keys").and_then(Value::as_array).map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        crate::webview::set_reserved(&keys);
+        let state = crate::webview::state();
+        if state != self.browser_state {
+            self.browser_state = state;
+            changed = true;
+        }
+        if changed {
+            self.ctx_rev += 1;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn send_composer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.composers.get(id).cloned() else { return };
         let typed = state.read(cx).value().trim().to_string();
+        if self.clearing.contains(id) {
+            self.toast("Clearing this conversation. Your draft is still here.".to_string(), window, cx);
+            return;
+        }
+        if typed == "/clear" && self.chat(id).is_some_and(|c| c.transport == "sdk"
+            && (c.state != "idle" || self.queued.get(id).is_some_and(|q| !q.is_empty()))) {
+            self.toast("Wait for this agent and its queued messages to finish before using /clear.".to_string(), window, cx);
+            return;
+        }
         let Some(paths) = self.take_attachments(id) else {
             self.send_when_ready.insert(id.to_string());
             let t = self.tr("sending_after_upload", "Sending when the upload finishes", &[]);
@@ -4331,7 +4601,12 @@ impl Workspace {
             state.update(cx, |s, cx| s.set_value("", window, cx));
             return;
         }
-        let busy = self.chat(id).is_some_and(|c| c.state == "working" || c.state == "waiting") || self.queued.get(id).is_some_and(|q| !q.is_empty());
+        // Only an active SDK turn that advertises steering may bypass the queue.
+        // Preserve the order of earlier drafts and never answer a permission prompt by sending text.
+        let busy = self.queued.get(id).is_some_and(|q| !q.is_empty()) || self.chat(id).is_some_and(|c| {
+            let steer = c.transport == "sdk" && c.capabilities["steering"] == true && c.waiting_on.is_none();
+            c.state == "waiting" || (c.state == "working" && !steer)
+        });
         let queue = self.settings.chat.get("queue").and_then(Value::as_bool) != Some(false);
         if id == crate::designer::CHAT_ID {
             self.designer_send(text, cx);
@@ -4345,6 +4620,10 @@ impl Workspace {
         self.notify_transcript(id, cx);
         self.recall.remove(id);
         state.update(cx, |s, cx| s.set_value("", window, cx));
+        // The composer controls read the cached draft before the textarea renders.
+        self.live_md.remove(id);
+        self.sync_markdown(id, window, cx);
+        self.ctx_rev += 1;
         cx.notify();
     }
 
@@ -4932,7 +5211,43 @@ impl Workspace {
             self.watch_transcript(&chat_id, cx);
         }
         let working = if designer { self.designer.working } else { self.chat(&chat_id).map(|c| c.state == "working").unwrap_or(false) };
+        // `props.empty_view`: a node drawn instead of the list once the transcript has loaded with nothing in it
+        // (a new chat), with `.props.c` the chat. Not while loading, and not once anything is sent.
+        if let Some(spec) = props.get("empty_view").filter(|v| v.is_object()).cloned() {
+            let empty = !designer && !working && self.transcripts.get(&chat_id).is_some_and(|t| t.items.is_empty() && t.lines == 0);
+            if empty {
+                let c = self.chat(&chat_id).map(|c| self.chat_json(c)).unwrap_or(Value::Null);
+                if let Some(el) = self.render_part(Some(&spec), serde_json::json!({ "c": c }), &format!("empty_view[{chat_id}]"), window, cx) {
+                    return div().size_full().child(el).into_any_element();
+                }
+            }
+        }
         let state = self.sync_list(&chat_id, working);
+        // Drawn again after being out of the window (its tab was switched away from): the list measures its rows
+        // anew then and can land somewhere else (a transcript read part-way up jumped to near its top), so the
+        // place you were reading is put back over the next frames, once the rows have their heights again.
+        let mut fresh = false;
+        let _ = window.use_keyed_state(SharedString::from(format!("transcript-mounted:{chat_id}")), cx, |_, _| fresh = true);
+        if fresh && !state.is_following_tail() && state.item_count() > 0 {
+            let top = state.logical_scroll_top();
+            let (list, id) = (state.clone(), chat_id.clone());
+            cx.spawn(async move |this, cx| {
+                for ms in [30u64, 120, 300] {
+                    cx.background_executor().timer(Duration::from_millis(ms)).await;
+                    let alive = this.update(cx, |ws, cx| {
+                        let now = list.logical_scroll_top();
+                        if !list.is_following_tail() && (now.item_ix != top.item_ix || now.offset_in_item != top.offset_in_item) {
+                            list.scroll_to(top);
+                            ws.notify_transcript(&id, cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if !designer && !state.is_following_tail() && state.item_count() > 0 && state.logical_scroll_top().item_ix <= self.settings.num("chat.load_earlier_within", 0.) as usize && self.transcripts.get(&chat_id).is_some_and(|t| t.start > 0) {
             self.load_earlier(&chat_id, None, cx);
         }
@@ -5015,12 +5330,14 @@ impl Workspace {
         self.loading_earlier.insert(chat_id.to_string(), page.is_some());
         let page = page.unwrap_or_else(|| self.settings.chat.get("transcript_page").and_then(Value::as_u64).unwrap_or(600) as usize);
         let before = t.start;
+        let generation = self.chat(chat_id).and_then(|c| c.context_generation.clone());
         let remote = self.route(&Call::TranscriptUnwatch { chat_id: chat_id.to_string() });
         let id = chat_id.to_string();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = remote.call(Call::TranscriptRead { chat_id: id.clone(), from: 0, tail: Some(page), before: Some(before) }).await;
             this.update(cx, |ws, cx| {
+                if ws.chat(&id).is_some_and(|c| c.context_generation != generation) { return; }
                 ws.loading_earlier.remove(&id);
                 if let Ok(v) = res {
                     let entries = v["entries"].as_array().cloned().unwrap_or_default();
@@ -5052,7 +5369,7 @@ impl Workspace {
     }
 
     /** `chat.follow`: "at_bottom" (stay at the newest message while you're there), "always", or "never". */
-    fn follow_mode(&self) -> String {
+    pub(crate) fn follow_mode(&self) -> String {
         self.settings.chat.get("follow").and_then(Value::as_str).unwrap_or("at_bottom").to_string()
     }
 
@@ -5103,7 +5420,7 @@ impl Workspace {
                 use crate::ui::trace_view::Block;
                 let holds = |b: &Block| match b {
                     Block::One(i) => *i == item,
-                    Block::Steps(v) | Block::Background(v) => v.contains(&item),
+                    Block::Steps(v) | Block::Background(v) | Block::Turn(v, _) => v.contains(&item),
                     Block::Pending(_) => false,
                 };
                 let found = blocks.iter().position(holds).or_else(|| blocks.iter().position(|b| first_item(b).is_some_and(|f| f >= item)));
@@ -5477,7 +5794,7 @@ impl Workspace {
             "terminal"
         } else if self.composers.values().any(|c| c.read(cx).focus_handle(cx).is_focused(window)) {
             "composer"
-        } else if window.has_focused_input(cx) {
+        } else if window.has_focused_input(cx) || crate::ui::widgets::focused_field(window, cx).is_some() || self.inputs.values().any(|i| i.read(cx).focus_handle(cx).is_focused(window)) {
             "input"
         } else {
             ""
@@ -5594,6 +5911,7 @@ impl Render for Workspace {
         self.perf.borrow_mut().spans.insert("fingerprints", 0.);
         crate::ui::anim::set_fps(if self.motion.borrow().enabled { self.settings.motion.get("animation_fps").and_then(Value::as_f64).unwrap_or(60.) } else { 0. });
         crate::ui::anim::clear("");
+        crate::webview::clear("");
         self.thumbs.clear("");
         self.register_terminals(cx);
         let t = std::time::Instant::now();
@@ -5647,6 +5965,18 @@ impl Render for Workspace {
             self.focus_now = area;
             self.ctx_rev += 1;
         }
+        // Which tile has the keyboard (Tab can carry it from one tile's message box to the next's): scripts
+        // keep the selection ring on it.
+        let tile = if let Some((id, _)) = self.composers.iter().find(|(_, c)| c.read(cx).focus_handle(cx).is_focused(window)) {
+            Some(if id == crate::designer::CHAT_ID { "term:designer".to_string() } else { id.clone() })
+        } else {
+            // A tile's own shell is keyed "<worktree>#<tile id>".
+            self.terminals.iter().find(|(_, t)| t.read(cx).is_focused(window)).and_then(|(k, _)| k.rsplit_once('#').map(|(_, id)| format!("term:{id}")))
+        };
+        if tile != self.focus_tile_now {
+            self.focus_tile_now = tile;
+            self.ctx_rev += 1;
+        }
         let mods = window.modifiers();
         let cmd = mods.platform;
         if cmd != self.cmd_held {
@@ -5656,6 +5986,11 @@ impl Render for Workspace {
         let alt = alt_alone(&mods);
         if alt != self.alt_held {
             self.alt_held = alt;
+            self.ctx_rev += 1;
+        }
+        let ctrl = ctrl_shift(&mods);
+        if ctrl != self.ctrl_shift_held {
+            self.ctrl_shift_held = ctrl;
             self.ctx_rev += 1;
         }
         let dragging = cx.has_active_drag();
@@ -5755,7 +6090,7 @@ impl Render for Workspace {
             .capture_any_mouse_up(cx.listener(|ws, _, _, _| ws.refresh_regions = true))
             .on_key_down(cx.listener(Self::type_to_focus))
             .on_modifiers_changed(cx.listener(|ws, e: &ModifiersChangedEvent, _, cx| {
-                if e.modifiers.platform != ws.cmd_held || alt_alone(&e.modifiers) != ws.alt_held {
+                if e.modifiers.platform != ws.cmd_held || alt_alone(&e.modifiers) != ws.alt_held || ctrl_shift(&e.modifiers) != ws.ctrl_shift_held {
                     cx.notify();
                 }
             }))
@@ -6025,7 +6360,7 @@ fn load_state() -> Map<String, Value> {
 impl TranscriptList {
     pub(crate) fn kinds(&self) -> Vec<String> {
         use crate::ui::trace_view::Block;
-        self.blocks.iter().map(|b| match b { Block::One(i) => format!("one:{i}"), Block::Steps(v) => format!("steps:{}", v.len()), Block::Background(v) => format!("background:{}", v.len()), Block::Pending(t) => t.to_string() }).collect()
+        self.blocks.iter().map(|b| match b { Block::One(i) => format!("one:{i}"), Block::Steps(v) => format!("steps:{}", v.len()), Block::Background(v) => format!("background:{}", v.len()), Block::Turn(v, _) => format!("turn:{}", v.len()), Block::Pending(t) => t.to_string() }).collect()
     }
 }
 
@@ -6049,7 +6384,7 @@ pub(crate) struct TranscriptList {
     working: bool,
     items: usize,
     /** New messages came in while scrolled up. */
-    unseen: bool,
+    pub(crate) unseen: bool,
 }
 
 pub enum Attachment {
@@ -6410,7 +6745,7 @@ fn first_item(b: &crate::ui::trace_view::Block) -> Option<usize> {
     use crate::ui::trace_view::Block;
     match b {
         Block::One(i) => Some(*i),
-        Block::Steps(v) | Block::Background(v) => v.first().copied(),
+        Block::Steps(v) | Block::Background(v) | Block::Turn(v, _) => v.first().copied(),
         Block::Pending(_) => None,
     }
 }
@@ -6430,6 +6765,11 @@ fn block_sig(items: &[Item], b: &crate::ui::trace_view::Block) -> u64 {
         Block::One(i) => one(*i),
         Block::Steps(v) => v.iter().for_each(|i| one(*i)),
         Block::Background(v) => v.iter().for_each(|i| one(*i)),
+        Block::Turn(v, s) => {
+            // Its start item is in the hash too, so the row redraws when the turn's clock changes.
+            one(s.unwrap_or(usize::MAX));
+            v.iter().for_each(|i| one(*i));
+        }
         Block::Pending(t) => t.hash(&mut h),
     }
     h.finish()
@@ -6504,4 +6844,61 @@ pub(crate) struct PendingMove {
 /** ⌥ is down without ⌘ or ⌃ (⇧ allowed): `.app.alt_held`. */
 fn alt_alone(m: &Modifiers) -> bool {
     m.alt && !m.platform && !m.control
+}
+
+/** ⌃ and ⇧ are down without ⌘ or ⌥: `.app.ctrl_shift_held`. */
+fn ctrl_shift(m: &Modifiers) -> bool {
+    m.control && m.shift && !m.platform && !m.alt
+}
+
+#[cfg(test)]
+mod link_route_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_matching_link_runs_its_action_with_the_url_and_named_groups() {
+        super::set_link_routes(Some(&json!([
+            {"match": "^https://gitlab\\.com/(?P<project>.+?)/-/merge_requests/(?P<iid>\\d+)", "do": "mr.open"},
+            {"match": "^https://lgtm\\.redo\\.builders/mr/(?P<project_id>\\d+)/(?P<iid>\\d+)", "do": {"do": "mr.open", "via": "lgtm"}}
+        ])));
+        let a = super::link_route("https://gitlab.com/redo/app/-/merge_requests/90684#note_1").unwrap();
+        assert_eq!(a, json!({"do": "mr.open", "url": "https://gitlab.com/redo/app/-/merge_requests/90684#note_1", "project": "redo/app", "iid": "90684"}));
+        let b = super::link_route("https://lgtm.redo.builders/mr/86134161/90684").unwrap();
+        assert_eq!((b["via"].as_str(), b["project_id"].as_str(), b["iid"].as_str()), (Some("lgtm"), Some("86134161"), Some("90684")));
+        assert!(super::link_route("https://example.com").is_none());
+        // A file by path, with the line it points at (the route in the user's settings, `file.open`).
+        super::set_link_routes(Some(&json!([
+            {"match": "(?i)^(?:file://(?:localhost)?)?(?P<path>/[^/].*\\.(?:png|jpe?g|gif|webp))$", "do": "image.view"},
+            {"match": "(?i)^(?:file://(?:localhost)?)?(?P<path>/[^?#]+?\\.(?:tsx?|mts|cts|jsx?|mjs|cjs|jsonc?|mdx?|rs|py|rb|go|java|kts?|swift|c|h|cc|cpp|hpp|css|scss|html?|vue|svelte|ya?ml|toml|sh|zsh|bash|sql|graphql|gql|txt|log|lock|xml|svg|plist|lua|php|ini|cfg|conf|env))(?::(?P<line>\\d+)(?::\\d+)?)?(?:#L(?P<line2>\\d+))?$", "do": "file.open"}
+        ])));
+        let f = |url: &str| super::link_route(url).map(|a| (a["do"].as_str().unwrap_or("").to_string(), a["path"].as_str().map(str::to_string), a["line"].as_str().map(str::to_string), a["line2"].as_str().map(str::to_string)));
+        let path = "/Users/william/code/lab/packages/contracts/src/first-party-apps.ts";
+        assert_eq!(f(&format!("{path}:149")), Some(("file.open".into(), Some(path.into()), Some("149".into()), None)));
+        assert_eq!(f(&format!("{path}:10:5")), Some(("file.open".into(), Some(path.into()), Some("10".into()), None)));
+        assert_eq!(f(&format!("file://{path}#L12")), Some(("file.open".into(), Some(path.into()), None, Some("12".into()))));
+        assert_eq!(f(path), Some(("file.open".into(), Some(path.into()), None, None)));
+        assert_eq!(f("/Users/william/code/lab/shot.png").map(|x| x.0), Some("image.view".to_string()));
+        assert_eq!(f("https://example.com/a.ts"), None);
+        assert_eq!(f("src/a.ts:3"), None);
+        super::set_link_routes(None);
+    }
+}
+
+/** Keeps the window on its display: a window larger than the screen it's on (moved from a big monitor to the
+laptop, or unplugged from one, or restored from a frame saved there) shrinks to the screen's edge, so no part of
+it, and none of its tiles, hang off screen out of reach. A full-screen window is left alone. */
+fn fit_to_display(window: &mut Window, cx: &mut App) {
+    if window.is_fullscreen() {
+        return;
+    }
+    let Some(display) = window.display(cx) else { return };
+    let screen = display.visible_bounds();
+    let b = window.bounds();
+    let right = screen.origin.x + screen.size.width;
+    let bottom = screen.origin.y + screen.size.height;
+    let w = (right - b.origin.x).min(b.size.width).max(px(640.));
+    let h = (bottom - b.origin.y).min(b.size.height).max(px(420.));
+    if w + px(1.) < b.size.width || h + px(1.) < b.size.height {
+        window.resize(size(w, h));
+    }
 }

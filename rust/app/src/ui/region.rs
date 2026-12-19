@@ -364,6 +364,7 @@ impl Workspace {
     fn draw_region(&mut self, id: &str, me: WeakEntity<Region>, node: &Value, ctx: &Val, path: &str, motion_off: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.kept.remove(id);
         crate::ui::anim::clear(id);
+        crate::webview::clear(id);
         self.thumbs.clear(id);
         self.region_views.insert(id.to_string(), me);
         self.perf.borrow_mut().regions_drawn.push(id.to_string());

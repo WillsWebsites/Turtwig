@@ -31,7 +31,7 @@ import agent_runtime
 
 HOME = Path.home()
 HOST = abxcfg.host_id()
-AGENT_HOME = HOME / ".agent-box"
+AGENT_HOME = Path(os.environ.get("AGENT_BOX_HOME") or HOME / ".agent-box")
 STATE_DIR = AGENT_HOME / "state"
 REGISTRY = STATE_DIR / "registry" / "chats"
 PROJECTS = HOME / ".claude" / "projects"

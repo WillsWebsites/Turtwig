@@ -1,0 +1,147 @@
+{
+ "name": "Poimandres Storm (William)",
+ "appearance": "dark",
+ "style": {
+  "editor.background": "#222222",
+  "editor.foreground": "#a6accd",
+  "editor.active_line.background": "#818cc425",
+  "editor.line_number": "#868cad50",
+  "editor.active_line_number": "#a6accd",
+  "editor.invisible": "#404350",
+  "editor.gutter.background": "#222222",
+  "error": "#d0679d",
+  "warning": "#e6b587",
+  "info": "#ADD7FF",
+  "hint": "#7390AAb3",
+  "syntax": {
+   "comment": {
+    "color": "#868cadB0",
+    "font_style": "italic"
+   },
+   "comment_doc": {
+    "color": "#868cadB0",
+    "font_style": "italic"
+   },
+   "keyword": {
+    "color": "#5DE4c7"
+   },
+   "operator": {
+    "color": "#91B4D5"
+   },
+   "boolean": {
+    "color": "#5DE4c7"
+   },
+   "number": {
+    "color": "#5DE4c7"
+   },
+   "constant": {
+    "color": "#ADD7FF"
+   },
+   "function": {
+    "color": "#ea8fa7"
+   },
+   "variable": {
+    "color": "#fff3e4"
+   },
+   "variable.special": {
+    "color": "#5DE4c7"
+   },
+   "string": {
+    "color": "#e9db8e"
+   },
+   "string.special": {
+    "color": "#e9db8e"
+   },
+   "string.special.symbol": {
+    "color": "#5DE4c7"
+   },
+   "string.escape": {
+    "color": "#5fb3a1"
+   },
+   "string.regex": {
+    "color": "#5fb3a1"
+   },
+   "type": {
+    "color": "#78b7ff"
+   },
+   "constructor": {
+    "color": "#78b7ff"
+   },
+   "enum": {
+    "color": "#78b7ff"
+   },
+   "variant": {
+    "color": "#78b7ff"
+   },
+   "property": {
+    "color": "#e4f0fb"
+   },
+   "attribute": {
+    "color": "#91B4D5"
+   },
+   "tag": {
+    "color": "#5DE4c7"
+   },
+   "tag.doctype": {
+    "color": "#91B4D5"
+   },
+   "label": {
+    "color": "#a6accd"
+   },
+   "preproc": {
+    "color": "#5DE4c7"
+   },
+   "punctuation": {
+    "color": "#a6accd"
+   },
+   "punctuation.bracket": {
+    "color": "#a6accd"
+   },
+   "punctuation.delimiter": {
+    "color": "#a6accd"
+   },
+   "punctuation.special": {
+    "color": "#5DE4c7"
+   },
+   "punctuation.list_marker": {
+    "color": "#ADD7FF"
+   },
+   "embedded": {
+    "color": "#a6accd"
+   },
+   "primary": {
+    "color": "#a6accd"
+   },
+   "predictive": {
+    "color": "#7390AAb3"
+   },
+   "hint": {
+    "color": "#7390AAb3"
+   },
+   "title": {
+    "color": "#e4f0fb",
+    "font_weight": 700
+   },
+   "link_text": {
+    "color": "#ADD7FF"
+   },
+   "link_uri": {
+    "color": "#5DE4c7"
+   },
+   "emphasis": {
+    "color": "#7390AA",
+    "font_style": "italic"
+   },
+   "emphasis.strong": {
+    "color": "#7390AA",
+    "font_weight": 700
+   },
+   "text.literal": {
+    "color": "#ADD7FF"
+   },
+   "text.code.span": {
+    "color": "#ADD7FF"
+   }
+  }
+ }
+}

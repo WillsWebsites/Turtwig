@@ -29,23 +29,42 @@ always-on Coder workspace (the box), plus the tooling both machines share.
 
 ## Install on a Mac
 
+Use a Mac with Xcode Command Line Tools, Rust via rustup, CMake, and GitHub access
+to this private repository. If you use Homebrew, install CMake with
+`brew install cmake`. Sign in to GitHub as WillsWebsites before cloning.
+
 ```bash
-git clone git@github.com:JarronConover/Turtwig.git ~/dev/turtwig
-~/dev/turtwig/bin/install
+git clone git@github.com:WillsWebsites/Turtwig.git ~/dev/turtwig
+cd ~/dev/turtwig
+bin/install
 ```
 
-It needs Rust (`bin/install` says how to get it). The app opens on a setup
-guide: your agents, an optional Coder workspace to run chats on (it installs
-Turtwig there for you), and a private repo for backups. "Set up Turtwig…" in the
-command palette (⌘K) brings the guide back; `bin/setup` is what it runs.
+The first build downloads Chromium and can take several minutes. The installer
+opens the app from ~/Applications. Use the setup guide to connect your local
+Codex or Claude CLI. The Coder workspace and separate backup repository are
+optional. You can reopen setup with **Set up Turtwig…** in the command palette.
 
-A fresh install looks and works like Jarron's: `user-settings/` (settings.jsonc,
-scripts/, ui-state.json) is built into the app and seeded into
-`~/.agent-box/state/settings` on first launch, with home paths as `~` and no
-chats or shells from his machine. Files already there are never overwritten,
-so `git pull` and a rebuild bring a newer baseline without touching yours;
-"Reset to Turtwig baseline" in the palette backs your files up to
-`settings.bak-<stamp>/` and adopts it.
+The first launch seeds the tile layout, browser, chat history controls, companion
+agents, file drawer, provider icons and theme from [user-settings](user-settings/).
+New agents start in ~/dev/turtwig. Use the project picker to switch checkouts.
+Sign in to browser sites separately on this Mac. Your chat history, tabs, cookies,
+drafts and credentials stay on the original machine.
+
+### Update an existing checkout
+
+Quit Turtwig, then run the following commands.
+
+```bash
+cd ~/dev/turtwig
+git pull --ff-only origin main
+bin/install
+```
+
+Existing settings and scripts are preserved. To adopt this version's layout
+on an older installation, use **Reset to Turtwig baseline** in the command
+palette. It backs up the previous settings, scripts and UI state in a
+`settings.bak-<stamp>` directory before replacing them. Back up any custom
+notes and layouts you want to keep.
 
 ## Branches
 

@@ -1358,7 +1358,7 @@
             },
             { "type": "IconButton", "props": { "icon": "pencil", "size": 22, "tooltip": "Edit", "do": { "do": "queue.edit", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } },
             { "type": "IconButton", "props": { "icon": "send", "size": 22, "tooltip": "Send now", "do": { "do": "queue.send_now", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } },
-            { "type": "IconButton", "props": { "icon": "x", "size": 22, "tooltip": "Remove", "do": { "do": "queue.remove", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } }
+            { "type": "IconButton", "props": { "icon": "x", "size": 22, "tooltip": "Remove from queue (back to the message box)", "do": { "do": "queue.remove", "chat": "{{ .props.c.id }}", "index": "{{ .q.key }}" } } }
           ]
         }
       ]
@@ -2347,6 +2347,7 @@
           }
         },
         {
+          "id": "agent-model-effort",
           "type": "text",
           "props": {
             "text": "{{ {low:\"Low\",medium:\"Medium\",high:\"High\",xhigh:\"Extra high\",max:\"Max\",ultra:\"Ultra\",persistent:\"Persistent\",default:\"Default\"}[((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .effort // \"medium\")] // ((.data.model_selection[.props.chat] // {agent: .props.agent, model: .props.model, effort: .props.effort}) | .effort // \"medium\") }}"
@@ -2521,6 +2522,7 @@
           }
         },
         {
+          "id": "agent-model-note",
           "type": "text",
           "props": {
             "text": "Continues here with your next message."
@@ -2879,6 +2881,13 @@
     // "N background updates" row, up to the next thing you send (or a compaction). A reply such a turn ends with shows,
     // unless it ends in `quiet_reply` (an agent's way of saying nothing's new).
     "fold_background": true,
+    // Each finished turn's work (steps, thinking and in-between replies) as one "Worked for 4m 12s" row above
+    // its final reply, as T3 Code does; click it to open. The turn still running stays open.
+    "fold_turns": true,
+    // Links in Markdown the app draws that run an action instead of opening the browser: [{match: <regex>,
+    // do: <action>}]. The action gets `url` and the regex's named groups as arguments; ⌘-click always opens
+    // the browser. Example: {"match": "^https://gitlab\\.com/(?P<project>.+?)/-/merge_requests/(?P<iid>\\d+)", "do": "mr.open"}.
+    "link_routes": [],
     "quiet_reply": "(quiet)",
     // Show thinking as Markdown instead of plain text.
     "thinking_markdown": false,
@@ -3540,6 +3549,11 @@
     // carry over)}], memory (memory_deletes: theirs carry over too), max_deletes (more in one run are skipped,
     // with a line in agent-box.log), skills_link, hooks_match {matcher (exact), command (regex)}, hosts (null:
     // every other host with ssh).
+    // MCP approval forms a Codex agent raises (Computer Use: "Allow Computer Use to use Google Chrome?"; and Turtwig's own tools, such as the browser ones) that
+    // Turtwig answers itself with "allow": Codex's form has no "always allow", so every use of an app stopped
+    // the agent until clicked. `servers`: the MCP servers asking; `modes`: only chats in these permission modes
+    // (the full-access ones). `modes: []` turns it off.
+    "auto_approve_mcp": { "servers": ["cua_repl", "computer-use", "computer_use", "turtwig"], "modes": ["auto", "bypassPermissions"] },
     "env_push": {
       "hosts": null,
       "paths": [

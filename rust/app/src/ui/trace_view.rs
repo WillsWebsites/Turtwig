@@ -19,6 +19,9 @@ pub(crate) enum Block {
     One(usize),
     Steps(Vec<usize>),
     Background(Vec<usize>),
+    /** A finished turn's work folded into one "Worked for …" row: the items it hides, and the item
+    that started the turn (your message), for the time it took. */
+    Turn(Vec<usize>, Option<usize>),
     Pending(&'static str),
 }
 
@@ -54,12 +57,115 @@ pub(crate) fn blocks_of(items: &[Item], working: bool) -> Vec<Block> {
         }
         blocks = folded;
     }
+    if crate::transcript::options().fold_turns {
+        blocks = fold_turns(items, blocks, working);
+    }
     let last_is_steps = matches!(blocks.last(), Some(Block::Steps(_) | Block::Background(_)));
     let tail_running = items.last().is_some_and(|i| matches!(i, Item::Tool { result: None, .. }));
     if working && crate::transcript::options().pending && !(last_is_steps && tail_running) {
         blocks.push(Block::Pending(if last_is_steps { "Working" } else { "Thinking" }));
     }
     blocks
+}
+
+/** Something that starts or ends a turn and always shows: what you sent, a model switch, a notice, a
+compaction. */
+fn turn_boundary(item: &Item) -> bool {
+    matches!(item, Item::User { .. } | Item::Image { .. } | Item::ModelSwitch { .. } | Item::Notice { .. } | Item::Wake)
+        || matches!(item, Item::Tool { name, .. } if name == "Compaction")
+}
+
+/** A reply short enough to be a sign-off: no headings, code or tables, and under two list items
+(T3 Code's `isThinReply`). */
+fn thin_reply(text: &str) -> bool {
+    let t = text.trim();
+    let rich = t.lines().any(|l| {
+        let l = l.trim_start();
+        (l.starts_with('#') && l.trim_start_matches('#').starts_with(' ')) || l.starts_with("```") || (l.starts_with('|') && l.trim_end().ends_with('|') && l.len() > 1)
+    });
+    let list = t.lines().filter(|l| {
+        let l = l.trim_start();
+        l.starts_with("- ") || l.starts_with("* ") || l.starts_with("+ ") || l.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    }).count();
+    t.chars().count() <= 260 && !rich && list < 2
+}
+
+/** Each finished turn as T3 Code shows it: one "Worked for …" row holding its steps and in-between
+replies, then the turn's final reply. The reply before a short sign-off stays too when it is the real
+answer (at least 1.5× as long). The turn still running, and a turn with nothing to fold, stay as they are. */
+fn fold_turns(items: &[Item], blocks: Vec<Block>, working: bool) -> Vec<Block> {
+    let first = |b: &Block| match b {
+        Block::One(i) => Some(*i),
+        Block::Steps(v) | Block::Background(v) | Block::Turn(v, _) => v.first().copied(),
+        Block::Pending(_) => None,
+    };
+    let is_boundary = |b: &Block| matches!(b, Block::Background(_)) || first(b).is_some_and(|i| turn_boundary(&items[i]));
+    let mut out: Vec<Block> = vec![];
+    let mut start: Option<usize> = None;
+    let mut run: Vec<Block> = vec![];
+    let flush = |run: &mut Vec<Block>, out: &mut Vec<Block>, start: Option<usize>, live: bool| {
+        let taken = std::mem::take(run);
+        let replies: Vec<usize> = taken.iter().filter_map(|b| match b {
+            Block::One(i) if matches!(items[*i], Item::Assistant { .. }) => Some(*i),
+            _ => None,
+        }).collect();
+        let work = taken.iter().any(|b| matches!(b, Block::Steps(_)));
+        // Nothing to fold: a lone reply, or replies with no work between them; or the turn is still going.
+        // A turn whose message isn't loaded yet (long chats load their newest lines first) still folds,
+        // as "Worked" without a time.
+        if live || (!work && replies.len() < 2) {
+            out.extend(taken);
+            return;
+        }
+        let mut keep: Vec<usize> = vec![];
+        if let Some(&last) = replies.last() {
+            keep.push(last);
+            let text = |i: usize| match &items[i] { Item::Assistant { text } => text.trim().to_string(), _ => String::new() };
+            let end = text(last);
+            if thin_reply(&end) {
+                // The answer a sign-off followed: the reply before it, past short notes.
+                if let Some(&prev) = replies.iter().rev().skip(1).find(|&&i| text(i).chars().count() >= 180) {
+                    if text(prev).chars().count() as f64 >= end.chars().count() as f64 * 1.5 {
+                        keep.push(prev);
+                    }
+                }
+            }
+        }
+        let hidden: Vec<usize> = taken.iter().flat_map(|b| match b {
+            Block::One(i) => vec![*i],
+            Block::Steps(v) => v.clone(),
+            _ => vec![],
+        }).filter(|i| !keep.contains(i)).collect();
+        if hidden.is_empty() {
+            out.extend(taken);
+            return;
+        }
+        out.push(Block::Turn(hidden, start));
+        keep.sort();
+        out.extend(keep.into_iter().map(Block::One));
+    };
+    for b in blocks {
+        if matches!(b, Block::Pending(_)) {
+            continue;
+        }
+        if is_boundary(&b) {
+            flush(&mut run, &mut out, start, false);
+            start = first(&b).filter(|i| matches!(items[*i], Item::User { .. } | Item::Image { .. }));
+            // A message with pictures: the turn's clock starts at its text.
+            if matches!(b, Block::One(i) if matches!(items[i], Item::Image { .. })) {
+                if let Some(Block::One(prev)) = out.last() {
+                    if matches!(items[*prev], Item::User { .. }) {
+                        start = Some(*prev);
+                    }
+                }
+            }
+            out.push(b);
+        } else {
+            run.push(b);
+        }
+    }
+    flush(&mut run, &mut out, start, working);
+    out
 }
 
 /** The rows of `items[range]`: each run of thinking and tool calls is one row. */
@@ -244,6 +350,37 @@ impl Workspace {
                 }
                 Some(trace.into_any_element())
             }
+            Block::Turn(v, start) => {
+                let key = format!("{chat_id}:turn:{}", v[0]);
+                let open = self.expanded_tools.contains(&key);
+                // From your message to the last thing the turn did that has a time (its final reply).
+                let end = v.iter().chain(blocks.get(bi + 1..).into_iter().flatten().filter_map(|b| match b { Block::One(i) => Some(i), _ => None }).take(2))
+                    .filter_map(|i| self.row_times.get(i)).fold(None::<f64>, |m, t| Some(m.map_or(*t, |m| m.max(*t))));
+                let secs = start.and_then(|s| self.row_times.get(&s).copied()).zip(end).map(|(a, b)| b - a).filter(|d| *d >= 1.);
+                let title = match secs {
+                    Some(d) => label("worked_for", "Worked for {time}", &[("time", &clock(d))]),
+                    None => label("worked", "Worked", &[]),
+                };
+                let icon = LineLook::of(&cs).icon("turn", "list-checks");
+                let mut lines = vec![];
+                if open {
+                    // The hidden items in runs of neighbours, each drawn as the transcript would.
+                    let mut k = 0;
+                    while k < v.len() {
+                        let mut e = k + 1;
+                        while e < v.len() && v[e] == v[e - 1] + 1 {
+                            e += 1;
+                        }
+                        let inner = steps_of(items, v[k]..v[e - 1] + 1);
+                        for j in 0..inner.len() {
+                            lines.extend(self.render_block(chat_id, items, &inner, j, false, window, cx));
+                        }
+                        k = e;
+                    }
+                }
+                let line = self.trace_line(&key, &icon, &title, false, false, true, open, lines, &st, &theme, cx);
+                Some(style::apply(v_flex(), &st("trace"), &theme).child(line).into_any_element())
+            }
             Block::Background(v) => {
                 let key = format!("{chat_id}:background:{}", v[0]);
                 let open = self.expanded_tools.contains(&key);
@@ -407,7 +544,7 @@ impl Workspace {
     pub(crate) fn markdown_with(&self, key: &str, text: &str, md: Option<&Map<String, Value>>, selectable: bool, theme: &Map<String, Value>) -> TextView {
         let angles = md.and_then(|m| m.get("show_angle_brackets")).and_then(Value::as_bool) != Some(false);
         let text = if angles { show_angle_brackets(text) } else { text.to_string() };
-        let view = TextView::markdown(SharedString::from(key.to_string()), text).selectable(selectable);
+        let view = TextView::markdown(SharedString::from(key.to_string()), text).selectable(selectable).on_link_click(crate::workspace::on_markdown_link);
         let view = match self.code_copy_button(theme) {
             Some(button) => view.code_block_actions(move |block, _, _| button(block)),
             None => view,
@@ -938,7 +1075,7 @@ thread_local! {
 }
 
 /** A layer over a transcript's list: in the capture phase, before any handler around the transcript runs, a
-wheel the list can take (room to scroll its way) is marked as taken, so the page behind doesn't scroll too. */
+wheel over a list that scrolls at all is marked as taken, so the page behind doesn't scroll too. */
 pub fn wheel_claim_layer(list: ListState) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -948,11 +1085,13 @@ pub fn wheel_claim_layer(list: ListState) -> impl IntoElement {
                 if phase != DispatchPhase::Capture || !hitbox.is_hovered(window) {
                     return;
                 }
-                let dy = e.delta.pixel_delta(window.line_height()).y;
+                // Like CSS `overscroll-behavior: contain`: a transcript long enough to scroll keeps the wheel
+                // even at its top or bottom, so reaching the end doesn't carry on into scrolling the tile page.
+                // One that fits whole lets the page scroll under it.
                 let top = list.logical_scroll_top();
                 let at_top = top.item_ix == 0 && top.offset_in_item <= px(0.);
                 let at_end = list.is_scrolled_to_end().unwrap_or(false);
-                if (dy > px(0.) && !at_top) || (dy < px(0.) && !at_end) {
+                if !(at_top && at_end) {
                     WHEEL_TAKEN.with(|w| w.set(Some((e.position, std::time::Instant::now()))));
                 }
             });
@@ -987,6 +1126,28 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_turn_folds_its_work_above_the_final_reply() {
+        use crate::ui::trace_view::{fold_turns, steps_of, Block};
+        let say = |t: &str| Item::Assistant { text: t.into() };
+        let items = vec![Item::User { text: "fix it".into() }, say("Looking."), tool(true), tool(true), say("Now the tests."), tool(true), say("Done: fixed it."),
+                         Item::User { text: "thanks".into() }, say("Anytime.")];
+        let folds = |b: &[Block]| b.iter().filter(|b| matches!(b, Block::Turn(..))).count();
+        let b = fold_turns(&items, steps_of(&items, 0..items.len()), false);
+        assert!(matches!(b.as_slice(), [Block::One(0), Block::Turn(v, Some(0)), Block::One(6), Block::One(7), Block::One(8)] if v == &vec![1, 2, 3, 4, 5]), "{:?}", b.iter().map(|x| match x { Block::Turn(v, _) => format!("turn{v:?}"), Block::One(i) => format!("one{i}"), _ => "other".into() }).collect::<Vec<_>>());
+        // The turn still running stays open; a lone reply with no work has nothing to fold.
+        assert_eq!(folds(&fold_turns(&items[..6], steps_of(&items, 0..6), true)), 0);
+        assert_eq!(folds(&fold_turns(&items[7..], steps_of(&items[7..], 0..2), false)), 0);
+        // A turn whose message is in lines not loaded yet folds too, without a start.
+        let b = fold_turns(&items[1..7], steps_of(&items[1..7], 0..6), false);
+        assert!(matches!(b.as_slice(), [Block::Turn(v, None), Block::One(5)] if v.len() == 5));
+        // A short sign-off keeps the long answer before it visible too.
+        let long = "x".repeat(400);
+        let items = vec![Item::User { text: "why".into() }, tool(true), say(&long), tool(true), say("Pushed it.")];
+        let b = fold_turns(&items, steps_of(&items, 0..items.len()), false);
+        assert!(matches!(b.as_slice(), [Block::One(0), Block::Turn(v, _), Block::One(2), Block::One(4)] if v == &vec![1, 3]));
+    }
+
+    #[test]
     fn groups_steps_and_adds_the_working_line() {
         let items = vec![Item::User { text: "hi".into() }, tool(true), tool(true), Item::Assistant { text: "ok".into() }, tool(true)];
         let b = blocks_of(&items, true);
@@ -995,7 +1156,7 @@ mod tests {
         let running = vec![Item::User { text: "hi".into() }, tool(false)];
         assert!(matches!(blocks_of(&running, true).last(), Some(Block::Steps(_))), "a running tool shows its own progress");
         assert!(!blocks_of(&items, false).iter().any(|b| matches!(b, Block::Pending(_))));
-        crate::transcript::set_options(&serde_json::json!({"group_steps": false}));
+        crate::transcript::set_options(&serde_json::json!({"group_steps": false, "fold_turns": false}));
         assert_eq!(blocks_of(&items[..3], false).len(), 3, "a row per step");
         crate::transcript::set_options(&serde_json::json!({}));
     }

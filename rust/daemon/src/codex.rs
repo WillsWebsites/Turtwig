@@ -73,6 +73,9 @@ fn item(it: &Value) -> Option<Value> {
     let s = |k: &str| it[k].as_str().unwrap_or("").to_string();
     let id = s("id");
     match it["type"].as_str()? {
+        // Codex summarized the thread to fit its context: the same collapsed step as a Claude compaction.
+        "ContextCompaction" => Some(json!({"type": "user", "isCompactSummary": true, "message": {"role": "user",
+            "content": "Codex summarized the earlier conversation to fit its context window."}})),
         "UserMessage" => {
             let mut content = vec![];
             for c in it["content"].as_array().into_iter().flatten() {
@@ -89,7 +92,14 @@ fn item(it: &Value) -> Option<Value> {
             }
             user(content)
         }
-        "AgentMessage" => assistant(texts(&it["content"]).iter().map(|t| text(t)).collect()),
+        // With its id, which the live copy streamed by bin/codex-sdk carries too, so the app swaps the live
+        // copy for this one instead of showing the reply twice.
+        "AgentMessage" => assistant(texts(&it["content"]).iter().map(|t| text(t)).collect()).map(|mut a| {
+            if let Some(id) = it["id"].as_str() {
+                a["message"]["id"] = json!(id);
+            }
+            a
+        }),
         "Reasoning" => {
             let mut parts = texts(&it["summary_text"]);
             if parts.is_empty() {
@@ -226,6 +236,14 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_compaction_is_a_compaction_step() {
+        let line = br#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction","id":"c1"}}}"#;
+        let e = entry(line);
+        assert_eq!(e["type"], "user");
+        assert_eq!(e["isCompactSummary"], true);
+    }
+
+    #[test]
     fn messages_become_user_and_assistant_text() {
         let u = entry(&done(json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "fix it", "text_elements": []}]})));
         assert_eq!(u["type"], "user");
@@ -233,6 +251,7 @@ mod tests {
         let a = entry(&done(json!({"type": "AgentMessage", "id": "m1", "content": [{"type": "Text", "text": "done"}], "phase": "final_answer"})));
         assert_eq!(a["type"], "assistant");
         assert_eq!(a["message"]["content"][0], json!({"type": "text", "text": "done"}));
+        assert_eq!(a["message"]["id"], "m1", "the id the live copy carries");
     }
 
     #[test]

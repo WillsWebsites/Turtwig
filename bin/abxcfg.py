@@ -25,11 +25,11 @@ import sys
 from pathlib import Path
 
 HOME = Path.home()
-AGENT_HOME = HOME / ".agent-box"
+AGENT_HOME = Path(os.environ.get("AGENT_BOX_HOME") or HOME / ".agent-box")
 
 
 def agent_home():
-    return Path.home() / ".agent-box"
+    return Path(os.environ.get("AGENT_BOX_HOME") or Path.home() / ".agent-box")
 
 
 AGENT_BOX_DIR = Path(__file__).resolve().parent.parent

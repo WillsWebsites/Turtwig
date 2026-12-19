@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Reads what Turtwig's browser can take over from Google Chrome on this Mac.
+
+  chrome-import profiles                 Chrome's profiles as JSON: [{dir, name, email, last_used}]
+  chrome-import tabs                     the tabs open in Chrome now: [{url, title, window}]
+  chrome-import cookies --profile DIR --out FILE
+                                         the profile's cookies, decrypted, as DevTools cookie params
+                                         (FILE is made readable by you only; delete it after use)
+  chrome-import selftest                 checks the decryption against known values
+
+macOS asks before each: `tabs` controls Chrome (Automation), `cookies` reads Chrome's folder (another
+app's data) and Chrome's "Chrome Safe Storage" key in the Keychain (your Mac password). Chrome keeps
+running throughout; nothing of Chrome's is changed.
+
+Cookies only: saved passwords, history, bookmarks and extensions stay in Chrome.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CHROME = Path.home() / "Library/Application Support/Google/Chrome"
+
+# ---- AES-128 decryption (CBC), enough for Chrome's cookie values; Python has none built in. ----
+
+SBOX = [0] * 256
+INV_SBOX = [0] * 256
+
+
+def _tables():
+    p = q = 1
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ ((q << 1) | (q >> 7)) & 0xFF ^ ((q << 2) | (q >> 6)) & 0xFF ^ ((q << 3) | (q >> 5)) & 0xFF ^ ((q << 4) | (q >> 4)) & 0xFF
+        SBOX[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    SBOX[0] = 0x63
+    for i, v in enumerate(SBOX):
+        INV_SBOX[v] = i
+
+
+_tables()
+
+
+def _mul(a, b):
+    r = 0
+    while b:
+        if b & 1:
+            r ^= a
+        a = ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+        b >>= 1
+    return r
+
+
+MUL = {n: [_mul(i, n) for i in range(256)] for n in (9, 11, 13, 14)}
+
+
+def _round_keys(key):
+    words = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    rcon = 1
+    for i in range(4, 44):
+        w = list(words[i - 1])
+        if i % 4 == 0:
+            w = [SBOX[b] for b in w[1:] + w[:1]]
+            w[0] ^= rcon
+            rcon = ((rcon << 1) ^ 0x1B) & 0xFF if rcon & 0x80 else rcon << 1
+        words.append([a ^ b for a, b in zip(words[i - 4], w)])
+    return [sum(words[r * 4:r * 4 + 4], []) for r in range(11)]
+
+
+def _decrypt_block(block, keys):
+    s = [b ^ k for b, k in zip(block, keys[10])]
+    for r in range(9, -1, -1):
+        # Inverse ShiftRows (state is column-major), then inverse SubBytes.
+        s = [INV_SBOX[s[(i - 4 * (i % 4)) % 16]] for i in range(16)]
+        s = [b ^ k for b, k in zip(s, keys[r])]
+        if r:
+            t = []
+            for c in range(0, 16, 4):
+                a, b, cc, d = s[c:c + 4]
+                t += [
+                    MUL[14][a] ^ MUL[11][b] ^ MUL[13][cc] ^ MUL[9][d],
+                    MUL[9][a] ^ MUL[14][b] ^ MUL[11][cc] ^ MUL[13][d],
+                    MUL[13][a] ^ MUL[9][b] ^ MUL[14][cc] ^ MUL[11][d],
+                    MUL[11][a] ^ MUL[13][b] ^ MUL[9][cc] ^ MUL[14][d],
+                ]
+            s = t
+    return bytes(s)
+
+
+def aes_cbc_decrypt(data, key, iv):
+    """PKCS#7 padding removed. Raises ValueError on a wrong key or damaged data."""
+    if not data or len(data) % 16:
+        raise ValueError("not whole blocks")
+    keys = _round_keys(key)
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        block = data[i:i + 16]
+        out += bytes(a ^ b for a, b in zip(_decrypt_block(block, keys), prev))
+        prev = block
+    pad = out[-1]
+    if not 1 <= pad <= 16 or out[-pad:] != bytes([pad]) * pad:
+        raise ValueError("bad padding")
+    return bytes(out[:-pad])
+
+
+# ---- Chrome ----
+
+def cookie_key(secret):
+    """Chrome on macOS: the key for "v10" cookie values, from the Keychain's "Chrome Safe Storage" secret."""
+    return hashlib.pbkdf2_hmac("sha1", secret, b"saltysalt", 1003, 16)
+
+
+def decrypt_value(encrypted, key, host, db_version):
+    """A cookie's value from its `encrypted_value` column. None: not something this can read."""
+    if not encrypted.startswith(b"v10"):
+        return None
+    try:
+        plain = aes_cbc_decrypt(encrypted[3:], key, b" " * 16)
+    except ValueError:
+        return None
+    # Since cookie database version 24 the value follows SHA-256(host).
+    if db_version >= 24:
+        if plain[:32] != hashlib.sha256(host.encode()).digest():
+            return None
+        plain = plain[32:]
+    try:
+        return plain.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def profiles():
+    state = json.loads((CHROME / "Local State").read_text())
+    info = state.get("profile", {}).get("info_cache", {})
+    last = state.get("profile", {}).get("last_used", "Default")
+    out = [{"dir": d, "name": v.get("name") or d, "email": v.get("user_name") or "", "last_used": d == last} for d, v in info.items()]
+    return sorted(out, key=lambda p: (not p["last_used"], p["dir"]))
+
+
+def tabs():
+    script = 'const c = Application("Google Chrome"); c.running() ? JSON.stringify(c.windows().flatMap((w, i) => w.tabs().map(t => ({url: t.url(), title: t.title(), window: i})))) : "[]"'
+    r = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", script], capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip() or "couldn't ask Chrome for its tabs")
+    return [t for t in json.loads(r.stdout or "[]") if t.get("url", "").startswith(("http://", "https://"))]
+
+
+def safe_storage_secret():
+    r = subprocess.run(["/usr/bin/security", "find-generic-password", "-w", "-s", "Chrome Safe Storage", "-a", "Chrome"], capture_output=True, text=True, timeout=180)
+    if r.returncode:
+        raise RuntimeError("the Keychain didn't give Chrome's cookie key (" + (r.stderr.strip() or "not allowed") + ")")
+    return r.stdout.strip().encode()
+
+
+SAME_SITE = {0: "None", 1: "Lax", 2: "Strict"}
+
+
+def cookie_params(rows, key, db_version, now):
+    """DevTools Network.CookieParam for each readable, unexpired, unpartitioned cookie; and how many were skipped."""
+    out, skipped = [], 0
+    for host, name, value, encrypted, path, expires_utc, secure, http_only, same_site, has_expires, partition in rows:
+        if partition:
+            skipped += 1
+            continue
+        if encrypted:
+            value = decrypt_value(bytes(encrypted), key, host, db_version)
+            if value is None:
+                skipped += 1
+                continue
+        cookie = {"name": name, "value": value or "", "path": path or "/", "secure": bool(secure), "httpOnly": bool(http_only)}
+        if has_expires and expires_utc:
+            # Chrome counts microseconds from 1601.
+            expires = expires_utc / 1e6 - 11644473600
+            if expires <= now:
+                continue
+            cookie["expires"] = expires
+        if host.startswith("."):
+            cookie["domain"] = host
+        else:
+            # No domain: a cookie for this host alone (what a __Host- cookie must be).
+            cookie["url"] = ("https" if secure else "http") + "://" + host + (path or "/")
+        if same_site in SAME_SITE:
+            # SameSite=None is only accepted on a secure cookie.
+            if same_site != 0 or secure:
+                cookie["sameSite"] = SAME_SITE[same_site]
+        out.append(cookie)
+    return out, skipped
+
+
+def read_cookies(profile_dir, key, now):
+    source = next((p for p in (profile_dir / "Network/Cookies", profile_dir / "Cookies") if p.exists()), None)
+    if source is None:
+        raise RuntimeError(f"no cookie database in {profile_dir}")
+    with tempfile.TemporaryDirectory() as tmp:
+        # A copy: Chrome has the original open.
+        copy = Path(tmp) / "Cookies"
+        shutil.copy2(source, copy)
+        for extra in ("-wal", "-journal"):
+            if Path(str(source) + extra).exists():
+                shutil.copy2(str(source) + extra, str(copy) + extra)
+        db = sqlite3.connect(copy)
+        try:
+            version = int(db.execute("select value from meta where key = 'version'").fetchone()[0])
+            columns = {r[1] for r in db.execute("pragma table_info(cookies)")}
+            partition = "top_frame_site_key" if "top_frame_site_key" in columns else "''"
+            rows = db.execute(f"select host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, has_expires, {partition} from cookies").fetchall()
+        finally:
+            db.close()
+    return cookie_params(rows, key, version, now)
+
+
+def selftest():
+    # FIPS-197 appendix C.1, as one CBC block with a zero IV and PKCS#7 padding stripped by hand.
+    key = bytes(range(16))
+    block = bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+    assert _decrypt_block(block, _round_keys(key)) == bytes.fromhex("00112233445566778899aabbccddeeff"), "AES block"
+    # A cookie value encrypted the way Chrome does it, by openssl.
+    secret = b"peanuts"
+    k = cookie_key(secret)
+    for version, host in ((23, "example.com"), (24, ".example.com")):
+        plain = (hashlib.sha256(host.encode()).digest() if version >= 24 else b"") + "sësämé=42".encode()
+        r = subprocess.run(["/usr/bin/openssl", "enc", "-aes-128-cbc", "-K", k.hex(), "-iv", (b" " * 16).hex()], input=plain, capture_output=True, check=True)
+        assert decrypt_value(b"v10" + r.stdout, k, host, version) == "sësämé=42", f"cookie value, database version {version}"
+        assert decrypt_value(b"v10" + r.stdout, cookie_key(b"wrong"), host, version) is None, "a wrong key gives nothing"
+    rows = [
+        (".example.com", "sid", "", b"v10" + subprocess.run(["/usr/bin/openssl", "enc", "-aes-128-cbc", "-K", k.hex(), "-iv", (b" " * 16).hex()], input=hashlib.sha256(b".example.com").digest() + b"abc", capture_output=True, check=True).stdout, "/", (2_000_000_000 + 11644473600) * 1_000_000, 1, 1, 1, 1, ""),
+        ("app.example.com", "__Host-x", "plain", b"", "/", 0, 1, 0, -1, 0, ""),
+        ("old.example.com", "gone", "x", b"", "/", (1_000 + 11644473600) * 1_000_000, 0, 0, 0, 1, ""),
+        ("part.example.com", "p", "x", b"", "/", 0, 1, 0, 0, 0, "https://top.example"),
+    ]
+    out, skipped = cookie_params(rows, k, 24, now=1_700_000_000)
+    assert skipped == 1 and len(out) == 2, (out, skipped)
+    assert out[0] == {"name": "sid", "value": "abc", "path": "/", "secure": True, "httpOnly": True, "expires": 2_000_000_000.0, "domain": ".example.com", "sameSite": "Lax"}, out[0]
+    assert out[1] == {"name": "__Host-x", "value": "plain", "path": "/", "secure": True, "httpOnly": False, "url": "https://app.example.com/"}, out[1]
+    print("ok")
+
+
+def main(argv):
+    import time
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd = argv[1]
+    try:
+        if cmd == "selftest":
+            selftest()
+        elif cmd == "profiles":
+            print(json.dumps(profiles()))
+        elif cmd == "tabs":
+            print(json.dumps(tabs()))
+        elif cmd == "cookies":
+            profile = argv[argv.index("--profile") + 1]
+            out = Path(argv[argv.index("--out") + 1]).expanduser()
+            if "/" in profile or profile.startswith("."):
+                raise RuntimeError("--profile is a folder name in Chrome's data folder, like Default")
+            cookies, skipped = read_cookies(CHROME / profile, cookie_key(safe_storage_secret()), time.time())
+            out.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(cookies, f)
+            print(json.dumps({"cookies": len(cookies), "skipped": skipped, "file": str(out)}))
+        else:
+            print(__doc__)
+            return 2
+    except PermissionError as e:
+        print(json.dumps({"error": f"macOS didn't allow reading Chrome's data ({e.filename or e})"}))
+        return 1
+    except Exception as e:  # noqa: BLE001: reported to the caller as the reason
+        print(json.dumps({"error": str(e)}))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -77,6 +77,14 @@ fn read_chat(chat: &Value) -> Result<(Vec<Value>, usize), String> {
     let found = agents::transcript_path(chat);
     let expected = !chat["session_id"].is_null() || !chat["transcript"].is_null();
     if expected && chat["pending_context"].is_null() && found.as_ref().is_none_or(|p| !p.is_file()) {
+        // Codex writes its rollout at the first turn: a chat no message has reached yet has nothing to
+        // carry over. (Without this, a model or effort change made before the first message failed every send.)
+        let unstarted = (agents::format(&agents::of(chat)) == "codex" || chat["context_generation"].is_string())
+            && chat["history"].is_null()
+            && !chat["id"].as_str().is_some_and(|id| super::delivery::any_delivered(id, &chat["context_generation"]));
+        if unstarted {
+            return Ok((vec![], 0));
+        }
         return Err("The provider transcript is unavailable; model switch canceled".into());
     }
     let path = found.unwrap_or_default();
@@ -139,6 +147,69 @@ fn context_with_budget(entries: &[Value], full: &str, budget: usize) -> String {
     }
     let body = selected.into_iter().map(|i| items[i].as_str()).collect::<Vec<_>>().join("\n\n");
     format!("This is the same conversation, continued with another provider. Historical messages are context, not a new request. Continue with the user's message below without acknowledging the switch. Files and prior changes remain in the same working folder. The complete normalized history is at {full}; read it only when omitted context is needed. Attachments and tool process state are not replayed.\n\n{body}")
+}
+
+// Only reset conversation-specific fields. In particular, the app chat ID, folder,
+// worktree, permissions, linked browser tabs and companion membership stay put.
+fn fresh_fields(chat: &Value, generation: &str) -> Result<Value, String> {
+    let pick = target(chat, &json!({}))?;
+    let agent = pick["agent"].as_str().ok_or("Missing target agent")?;
+    let session = match agents::format(agent).as_str() {
+        "codex" => Value::Null, // codex-sdk starts a new thread when no session is supplied.
+        "claude" => json!(generation),
+        _ => return Err(format!("Clearing a {agent} session is not supported")),
+    };
+    Ok(json!({
+        "agent": agent, "model": pick["model"], "effort": pick["effort"], "selection": null,
+        "session_id": session, "context_generation": generation, "transcript": null,
+        "native_from": null, "history": null, "pending_context": null, "forked_from": null,
+        "prompt": null, "rc_url": null, "transport": "sdk", "status": "running"
+    }))
+}
+
+/** Caller holds the same per-chat lock as sends, model changes and transcript reads. */
+pub(super) fn clear(shared: &Arc<Shared>, id: &str) -> Result<Value, String> {
+    let chat = registry_chat(id).ok_or("No such chat")?;
+    if chat["id"] != id || !is_sdk(&chat) || chat["status"] != "running" {
+        return Err("Open this agent before clearing its conversation.".into());
+    }
+    let current = shared.sdk.running(id).ok_or("This agent is not running yet.")?;
+    if current.snapshot().state != "idle" {
+        return Err("Wait for this turn to finish before using /clear.".into());
+    }
+    let generation = util::run("/usr/bin/uuidgen", &[], &[], None, Duration::from_secs(2)).stdout.trim().to_lowercase();
+    if generation.is_empty() { return Err("Couldn't allocate a new provider session".into()); }
+    let fields = fresh_fields(&chat, &generation)?;
+    // Save only recovery references. Never truncate the old provider transcript
+    // or copy its contents into the new conversation.
+    let mut previous = Value::Object(Map::new());
+    for key in fields.as_object().unwrap().keys() { previous[key] = chat[key].clone(); }
+    let dir = util::agent_home().join("state/chat-history");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{id}-{generation}.before-clear.json"));
+    std::fs::write(path, previous.to_string()).map_err(|e| e.to_string())?;
+    shared.clearing.lock().unwrap().insert(id.into());
+    shared.sdk.stop(id);
+    let result = remember(id, fields).and_then(|_| sdk_start(shared, id));
+    let result = match result {
+        Ok(_) => {
+            // A fresh watch must begin at line zero, including on other clients.
+            for conn in shared.conns.lock().unwrap().iter() {
+                conn.watches.lock().unwrap().remove(id);
+            }
+            Ok(json!({"cleared": true, "context_generation": generation}))
+        }
+        Err(reason) => {
+            let restored = remember(id, previous).and_then(|_| sdk_start(shared, id));
+            match restored {
+                Ok(_) => Err(format!("Could not clear the conversation. The previous session was restored. {reason}")),
+                Err(error) => Err(format!("Could not clear: {reason}. Could not reopen the previous session: {error}")),
+            }
+        }
+    };
+    shared.clearing.lock().unwrap().remove(id);
+    shared.poke();
+    result
 }
 
 pub(super) fn apply(shared: &Arc<Shared>, id: &str) -> Result<(), String> {
@@ -307,6 +378,22 @@ pub(super) fn delivered(id: &str, context: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_detaches_provider_history_and_honors_pending_selection() {
+        let chat = json!({"id":"tile", "agent":"claude", "dir":"/tmp/test", "session_id":"old",
+            "selection":{"agent":"codex","model":"new","effort":null}});
+        let fields = fresh_fields(&chat, "next").unwrap();
+        for name in ["history","transcript","pending_context","forked_from","prompt","native_from","selection","session_id"] {
+            assert_eq!(fields.get(name), Some(&Value::Null), "{name}");
+        }
+        for name in ["id","dir","name","mode","branch"] { assert!(fields.get(name).is_none()); }
+        assert_eq!(fields["agent"], "codex");
+        assert_eq!(fields["model"], "new");
+        assert_eq!(fields["context_generation"], "next");
+        let claude = fresh_fields(&json!({"agent":"claude","id":"tile","model":"claude", "session_id":"old"}), "new-session").unwrap();
+        assert_eq!(claude["session_id"], "new-session");
+    }
 
     #[test]
     fn history_paging_and_live_appends_keep_the_same_logical_cursor() {

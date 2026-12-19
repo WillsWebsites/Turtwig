@@ -623,6 +623,7 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
             suggestion,
             agent: v.pointer("/selection/agent").and_then(Value::as_str).unwrap_or(&agent).to_string(),
             session: s("session_id"),
+            context_generation: s("context_generation"),
             repo: s("repo"),
             base: s("base"),
             model: if v["selection"].is_object() { v["selection"]["model"].as_str().map(str::to_string) }

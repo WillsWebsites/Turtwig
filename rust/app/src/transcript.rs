@@ -32,6 +32,9 @@ pub struct Options {
     pub group_steps: bool,
     /** Folds the turns an agent starts on its own into one row (`chat.fold_background`). */
     pub fold_background: bool,
+    /** Folds each finished turn's work (steps and in-between replies) into one "Worked for …" row above
+    its final reply, as T3 Code does (`chat.fold_turns`). */
+    pub fold_turns: bool,
     /** A reply ending in this (`chat.quiet_reply`) has nothing new: a turn the agent started on its own
     that ends with one folds whole. */
     pub quiet_reply: String,
@@ -61,6 +64,7 @@ impl Default for Options {
             pending: true,
             group_steps: true,
             fold_background: true,
+            fold_turns: true,
             quiet_reply: "(quiet)".into(),
             summary_chars: 140,
             labels: Value::Null,
@@ -101,6 +105,7 @@ pub fn set_options(chat: &Value) {
         pending: chat["pending"].get("show").and_then(Value::as_bool).unwrap_or(d.pending),
         group_steps: chat.get("group_steps").and_then(Value::as_bool).unwrap_or(d.group_steps),
         fold_background: chat.get("fold_background").and_then(Value::as_bool).unwrap_or(d.fold_background),
+        fold_turns: chat.get("fold_turns").and_then(Value::as_bool).unwrap_or(d.fold_turns),
         quiet_reply: chat.get("quiet_reply").and_then(Value::as_str).map_or(d.quiet_reply.clone(), str::to_string),
         summary_chars: chat.get("summary_chars").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(d.summary_chars),
         labels: chat.get("labels").cloned().unwrap_or(Value::Null),
@@ -234,6 +239,27 @@ pub enum Item {
     Wake,
 }
 
+/** The file's entry `e` is the reply `live` showed: the same message id, or (an entry without one, as
+older Codex rollouts give) an assistant message with the same text. Then the live copy goes, instead of
+staying under the file's copy as a second one. */
+fn same_reply(live: &Value, e: &Value) -> bool {
+    let id = |v: &Value| v.pointer("/message/id").and_then(Value::as_str).map(str::to_string);
+    if let (Some(a), Some(b)) = (id(live), id(e)) {
+        return a == b;
+    }
+    let text = |v: &Value| -> Option<String> {
+        if v.get("type").and_then(Value::as_str) != Some("assistant") {
+            return None;
+        }
+        let parts: Vec<String> = v.pointer("/message/content")?.as_array()?.iter()
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|c| c.get("text").and_then(Value::as_str).map(|t| t.trim().to_string())).collect();
+        let t = parts.join("\n");
+        (!t.is_empty()).then_some(t)
+    };
+    matches!((text(live), text(e)), (Some(a), Some(b)) if a == b)
+}
+
 /** A reply that says there's nothing new (ends in `chat.quiet_reply`). */
 pub fn is_quiet(text: &str) -> bool {
     let o = options();
@@ -271,6 +297,9 @@ pub struct Transcript {
     last_prompt: Option<(String, Option<String>, Option<usize>)>,
     /** An SDK chat's reply as it's written: where its items start, and the message so far. */
     pub(crate) live: Option<(usize, Value)>,
+    // File updates can beat the last streaming event, even across intervening tools.
+    saved_replies: HashSet<String>,
+    last_idless_reply: Option<Value>,
 }
 
 /** Something a chat started that's still running: a background shell or a subagent. */
@@ -300,6 +329,7 @@ impl Transcript {
     }
 
     pub fn append(&mut self, from: usize, entries: &[Value]) {
+        // (See `same_reply`: the file's copy of the live reply ends it.)
         if from != self.lines {
             if from < self.lines {
                 return;
@@ -317,7 +347,7 @@ impl Transcript {
                 self.truncate_live(*start);
             }
             self.push_timed(e);
-            let same = live.as_ref().is_some_and(|(_, m)| m.pointer("/message/id").is_some() && m.pointer("/message/id") == e.pointer("/message/id"));
+            let same = live.as_ref().is_some_and(|(_, m)| same_reply(m, e));
             if let (Some((_, m)), false) = (live, same) {
                 self.set_live(Some(&m));
             }
@@ -332,6 +362,14 @@ impl Transcript {
             self.truncate_live(start);
         }
         if let Some(m) = message {
+            let saved = m.pointer("/message/id").and_then(Value::as_str).is_some_and(|id| {
+                self.saved_replies.contains(id) || (id.starts_with("msg_")
+                    && self.last_idless_reply.as_ref().is_some_and(|e| same_reply(m, e)))
+            });
+            if saved {
+                self.revision += 1;
+                return;
+            }
             let start = self.items.len();
             self.push_entry(m);
             if self.items.len() > start {
@@ -342,6 +380,14 @@ impl Transcript {
     }
 
     fn truncate_live(&mut self, start: usize) {
+        // A user interjection can follow the streamed block. Only remove the block itself.
+        if let Some(end) = self.echoes.iter().map(|(_, i)| *i).filter(|i| *i >= start).min() {
+            self.tool_index.retain(|_, i| *i < start || *i >= end);
+            for i in (start..end).rev() {
+                self.remove_item(i);
+            }
+            return;
+        }
         self.items.truncate(start);
         self.times.retain(|i, _| *i < start);
         self.tool_index.retain(|_, i| *i < start);
@@ -350,6 +396,18 @@ impl Transcript {
 
     /** Adds a line's items, each message stamped with the line's `timestamp`. */
     fn push_timed(&mut self, e: &Value) {
+        if e["type"] == "assistant" && e["message"]["content"].as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "text")) {
+            self.last_idless_reply = None;
+            if let Some(id) = e["message"]["id"].as_str() {
+                self.saved_replies.insert(id.to_owned());
+            } else {
+                self.last_idless_reply = Some(e.clone());
+            }
+        } else if e["type"] == "user" && (e["message"]["content"].is_string()
+            || e["message"]["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "text"))) {
+            self.last_idless_reply = None;
+        }
         let from = self.items.len();
         self.push_entry(e);
         let Some(at) = e.get("timestamp").and_then(Value::as_str).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()) else { return };
@@ -501,6 +559,9 @@ impl Transcript {
             return;
         }
         self.items.remove(at);
+        if let Some((start, _)) = &mut self.live {
+            if at < *start { *start -= 1; }
+        }
         self.times = std::mem::take(&mut self.times).into_iter().filter(|(i, _)| *i != at).map(|(i, t)| (if i > at { i - 1 } else { i }, t)).collect();
         for i in self.tool_index.values_mut().chain(self.echoes.iter_mut().map(|e| &mut e.1)) {
             if *i > at {
@@ -549,6 +610,8 @@ impl Transcript {
             }
         }
         let shift = older.items.len();
+        if let Some((start, _)) = &mut self.live { *start += shift; }
+        self.saved_replies.extend(older.saved_replies);
         for i in self.tool_index.values_mut().chain(self.echoes.iter_mut().map(|e| &mut e.1)) {
             *i += shift;
         }
@@ -725,9 +788,13 @@ impl Transcript {
     }
 
     fn user_text(&mut self, text: &str) {
-        let text = if text.starts_with("<turtwig_context>\n") {
-            text.split_once("\n</turtwig_context>\n\n").map(|(_, message)| message).unwrap_or(text)
-        } else { text };
+        // A handoff can wrap the shared-workspace snapshot.
+        let mut text = text;
+        for _ in 0..2 {
+            if !text.starts_with("<turtwig_context>\n") { break; }
+            let Some((_, message)) = text.split_once("\n</turtwig_context>\n\n") else { break };
+            text = message;
+        }
         let t = text.trim();
         // A slash command shows as what was typed ("/loop /ship-feature X"), not its markup.
         if let Some(name) = between(t, "<command-name>", "</command-name>") {
@@ -966,6 +1033,51 @@ mod paging_tests {
         assert_eq!(t.items.len(), 3);
     }
     use serde_json::json;
+
+    #[test]
+    fn late_stream_after_saved_reply_and_tool_does_not_repeat_commentary() {
+        for id in [json!("msg_a"), json!(null)] {
+            let mut t = Transcript::default();
+            let mut reply = json!({"type":"assistant","message":{"id":id,"content":[{"type":"text","text":"Checking."}]}});
+            t.append(0, &[reply.clone(), json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"tool","input":{}}]}})]);
+            reply["message"]["id"] = json!("msg_a");
+            t.set_live(Some(&reply));
+            assert_eq!(t.items.len(), 2);
+            assert!(t.live.is_none());
+            t.append(2, &[json!({"type":"user","message":{"content":"again"}})]);
+            reply["message"]["id"] = json!("msg_b");
+            t.set_live(Some(&reply));
+            assert_eq!(t.items.len(), 4);
+        }
+    }
+
+    #[test]
+    fn steering_echo_survives_stream_updates_and_settles_once() {
+        let mut t = Transcript::default();
+        let reply = json!({"type":"assistant","message":{"id":"msg_a","content":[{"type":"text","text":"Checking."}]}});
+        t.set_live(Some(&reply));
+        t.echo("change course");
+        t.set_live(Some(&reply));
+        assert_eq!(t.last_user(), Some("change course"));
+        t.append(0, &[reply, json!({"type":"user","message":{"content":"change course"}})]);
+        assert_eq!(t.items.len(), 2);
+        assert_eq!(t.last_user(), Some("change course"));
+        assert!(t.echoes.is_empty());
+    }
+
+    #[test]
+    fn a_codex_reply_without_an_id_still_replaces_its_live_copy() {
+        // bin/codex-sdk streams the reply with Codex's id; an older daemon's rollout copy has none.
+        let mut t = Transcript::default();
+        t.append(0, &[json!({"type": "user", "message": {"role": "user", "content": "how often?"}})]);
+        t.set_live(Some(&json!({"type": "assistant", "live": true, "message": {"id": "msg_1", "role": "assistant", "content": [{"type": "text", "text": "I'll check the schedule."}]}})));
+        t.append(1, &[json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "I'll check the schedule."}]}})]);
+        assert_eq!(t.items.len(), 2, "the reply shows once");
+        // A different reply still being written stays.
+        t.set_live(Some(&json!({"type": "assistant", "live": true, "message": {"id": "msg_2", "role": "assistant", "content": [{"type": "text", "text": "Every hour."}]}})));
+        t.append(2, &[json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "hm"}]}})]);
+        assert!(matches!(t.items.last(), Some(Item::Assistant { text }) if text == "Every hour."));
+    }
 
     #[test]
     fn remembers_where_a_tail_load_started() {

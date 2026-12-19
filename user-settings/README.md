@@ -1,12 +1,17 @@
-# Turtwig's baseline settings
+# Turtwig's first-launch settings
 
-Jarron's `~/.agent-box/state/settings`: `settings.jsonc` (overrides on top of `rust/app/default-settings.jsonc`),
-`scripts/` (Rust scripts the app compiles) and `ui-state.json` (tiles, notes, picks). `briefs/` holds task briefs
-for the Turtwig agent and isn't seeded.
+The app embeds these files using `rust/app/build.rs` and `rust/app/src/baseline.rs`.
+It writes missing files to `~/.agent-box/state/settings` on startup and leaves
+existing files alone. The `briefs/` directory is for development only.
 
-The app embeds the first three at build time (`rust/app/build.rs`, `rust/app/src/baseline.rs`) and seeds
-them into the settings folder on launch when a file is missing; it never overwrites one that exists.
-"Reset to Turtwig baseline" in the palette backs the folder up to `settings.bak-<stamp>/` and seeds again.
+- `settings.jsonc` overrides the built-in defaults. The Mac runs locally with
+  the remote workspace disabled and browser Keychain protection enabled.
+- `scripts/*.rs` provides the custom actions and event handlers.
+- `ui-state.json` starts with three workspace tabs and a blank personal note.
+- The SVG icons, Poimandres theme and Claude usage helper support the toolbar
+  and file viewer.
 
-Keep these files portable: `~` for the home folder (the app expands it), no chat ids, worktree paths or
-shell ids in `ui-state.json` (the seeder drops them anyway, see `baseline::portable_state`).
+Keep the baseline portable. Use home-relative paths. Exclude real notes, chat
+and tab IDs, machine-specific connections, credentials and browser profiles.
+**Reset to Turtwig baseline** backs up the settings file, scripts directory
+and UI state before reseeding those parts.
