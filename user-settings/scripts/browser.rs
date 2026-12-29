@@ -1,7 +1,7 @@
 // The browser tile: one tile ("term:browser", kind "browser" in state.term_tiles) holding tabs, each a
 // native page (the `webview` node; see browser.* actions in SETTINGS.md).
 //
-// State: `browser_tabs` [{id, chat?, url, last?}] (url: where the tab started; the page's own address is
+// State: `browser_tabs` [{id, chat?, url, last?, pinned?, idle_since?}] (url: where the tab started; the page's own address is
 // `.browser.tabs[id].url`), `browser_cur` (the tab showing), `browser_group` (the group showing: an
 // agent's chat id, or "" for your own tabs), `browser_group_cur` {group: its tab last shown},
 // `browser_dismissed` {chat: url} (an agent's last tab the user closed: not reopened on its own for the
@@ -15,7 +15,7 @@
 // or a link that opens a window joins the group showing.
 //
 // Actions: browser.open_tile, browser.close_tile, browser.new_tab {url?, chat?, select?, focus?},
-// browser.close_tab {id?}, browser.select_tab {id}, browser.cycle {by}, browser.go {text},
+// browser.toggle_pin {id?}, browser.cleanup (unused agent tabs), browser.close_tab {id?}, browser.select_tab {id}, browser.cycle {by}, browser.go {text},
 // browser.open_for_chat {chat?}, browser.page {what: back | forward | reload | focus | external},
 // browser.find_open / browser.find_close (⌘F: the find bar), browser.link_tab {tab?, chat}, browser.select_group {group}, browser.import_chrome (asks first), browser.import_chrome_run {profile,
 // tabs?, cookies?}.
@@ -144,25 +144,12 @@ fn close_tab(id: &str) {
         d.insert(g.clone(), json!(url));
         ab::set("browser_dismissed", Value::Object(d));
     }
-    if cur().as_deref() == Some(id) {
-        // The neighbour in the same group; an emptied group gives way to your own tabs, then any tab.
-        let before = list[..at].iter().filter(|t| t["chat"].as_str().unwrap_or("") == g).count();
-        let next = same.get(before.min(same.len().saturating_sub(1))).copied()
-            .or_else(|| rest.iter().find(|t| t["chat"].is_null()))
-            .or_else(|| rest.first());
-        match next {
-            Some(t) => {
-                let (nid, ng) = (t["id"].as_str().unwrap_or(""), t["chat"].as_str().unwrap_or(""));
-                ab::set("browser_cur", json!(nid));
-                ab::set("browser_group", json!(ng));
-            }
-            None => {
-                ab::set("browser_cur", Value::Null);
-                ab::set("browser_group", json!(""));
-            }
-        }
-    }
-    ab::set("browser_tabs", Value::Array(rest));
+    let state = st();
+    let next = if state["browser_cur"] == id {
+        let before = list[..at].iter().filter(|t| owner(t) == g).count();
+        same.get(before.min(same.len().saturating_sub(1))).map(|t| tab_id(t))
+    } else { state["browser_cur"].as_str() };
+    replace_tabs(&state, &rest, next);
     ab::run(json!({ "do": "browser.close", "tab": id }));
 }
 
@@ -313,6 +300,8 @@ fn tab_of_chat(chat: &str) -> Option<String> {
 
 // Opens (or shows) the agent's tab at `url`.
 fn show_agent_tab(chat: &str, url: &str, select: bool) {
+    // A delayed dev-server lookup can finish after chat.closed.
+    if !chat_of(chat).is_some_and(|c| c["open"] == true) { return; }
     match tab_of_chat(chat) {
         Some(tab) => {
             let at = ab::context()["browser"]["tabs"][tab.as_str()]["url"].as_str().map(origin).unwrap_or_default();
@@ -412,8 +401,12 @@ fn watch_servers() {
 
 // The browser follows the selected agent: its tab shows when its tile is selected.
 fn follow_selection() {
-    let sel = selected_tile().unwrap_or_default();
-    let last = ab::context()["data"]["browser_last_sel"].as_str().unwrap_or("").to_string();
+    let snapshot = ab::call_sync("context.fields", json!([
+        "state.tab_cur", "state.tab_sel", "data.browser_last_sel"
+    ])).unwrap_or_else(|_| ab::context());
+    let cur = snapshot["state"]["tab_cur"].as_str().unwrap_or("work");
+    let sel = snapshot["state"]["tab_sel"][cur].as_str().unwrap_or("").to_string();
+    let last = snapshot["data"]["browser_last_sel"].as_str().unwrap_or("");
     if sel == last {
         return;
     }
@@ -426,26 +419,137 @@ fn follow_selection() {
     }
 }
 
-// Tabs whose agent closed lose the link (the page stays); tabs whose page is gone are dropped.
-fn tidy() {
-    let list = tabs();
-    let ctx = ab::context();
-    let open: Vec<&str> = ctx["chats"].as_array().map(|cs| cs.iter().filter(|c| c["open"].as_bool() == Some(true)).filter_map(|c| c["id"].as_str()).collect()).unwrap_or_default();
-    if open.is_empty() {
-        return;
-    }
-    let mut changed = false;
-    let next: Vec<Value> = list.into_iter().map(|mut t| {
-        if t["chat"].as_str().is_some_and(|c| !open.contains(&c)) {
-            t.as_object_mut().unwrap().remove("chat");
-            changed = true;
+// Missing from a model snapshot can mean reconnecting or resuming. Only an
+// explicit chat.closed event proves the user dismissed this particular owner.
+#[derive(Clone, Copy, PartialEq)]
+enum Cleanup<'a> {
+    Idle,
+    Manual,
+    Closed(&'a str),
+}
+
+fn owner(t: &Value) -> &str { t["chat"].as_str().unwrap_or("") }
+fn tab_id(t: &Value) -> &str { t["id"].as_str().unwrap_or("") }
+
+// The group keeps its selected tab, or the first tab (the same fallback as
+// show_group). Ignore old pointers to tabs that were moved or closed.
+fn group_heads<'a>(list: &'a [Value], state: &Value) -> BTreeMap<&'a str, &'a str> {
+    let mut heads = BTreeMap::new();
+    for t in list {
+        let (g, id) = (owner(t), tab_id(t));
+        if state["browser_group_cur"][g] == id || !heads.contains_key(g) {
+            heads.insert(g, id);
         }
-        t
-    }).collect();
-    if changed {
-        ab::set("browser_tabs", Value::Array(next));
+    }
+    heads
+}
+
+fn sweep(ctx: &Value, list: &[Value], mode: Cleanup) -> (Vec<Value>, Vec<String>) {
+    let state = &ctx["state"];
+    let now = ctx["now"].as_f64().unwrap_or(0.);
+    let heads = group_heads(list, state);
+    let idle: std::collections::BTreeSet<&str> = ctx["chats"].as_array().into_iter().flatten()
+        .filter(|c| c["open"] == true && c["alive"] == true && c["offline"] != true
+            && c["state"] == "idle" && !c["queued"].as_array().is_some_and(|q| !q.is_empty()))
+        .filter_map(|c| c["id"].as_str()).collect();
+    let mut keep = Vec::with_capacity(list.len());
+    let mut close = Vec::new();
+    for item in list {
+        let mut t = item.clone();
+        let (id, chat) = (tab_id(item), owner(item));
+        let page = &ctx["browser"]["tabs"][id];
+        if mode == Cleanup::Idle {
+            if let Some(url) = page["url"].as_str().filter(|u| !u.is_empty() && *u != "about:blank" && !u.starts_with("data:")) {
+                if t["last"] != url { t["last"] = json!(url); }
+            }
+            if let Some(icon) = page["favicon"].as_str().filter(|f| !f.is_empty()) {
+                if t["icon"] != icon { t["icon"] = json!(icon); }
+            }
+        }
+        if chat.is_empty() || id.is_empty() {
+            keep.push(t);
+            continue;
+        }
+        if mode == Cleanup::Closed(chat) {
+            if t["pinned"] == true {
+                // The agent no longer exists. Its pinned tabs become yours.
+                if let Some(o) = t.as_object_mut() { o.remove("chat"); o.remove("idle_since"); }
+                keep.push(t);
+            } else {
+                close.push(id.to_owned());
+            }
+            continue;
+        }
+        if !matches!(mode, Cleanup::Closed(_)) {
+            // Chromium marks a tab idle_hidden only after 30 seconds without
+            // display or a browser tool wake. A background click/read/type
+            // wakes it too. Record transitions, never write on each tick.
+            let parked = page["idle_hidden"] == true && page["shown"] != true && page["loading"] != true
+                && state["browser_cur"] != id && ctx["browser"]["focused"] != id;
+            if !parked || t["pinned"] == true {
+                if let Some(o) = t.as_object_mut() { o.remove("idle_since"); }
+            } else {
+                let since = t["idle_since"].as_f64().filter(|s| *s > 0. && *s <= now);
+                if since.is_none() && now > 0. { t["idle_since"] = json!(now); }
+                if idle.contains(chat) && heads.get(chat).copied() != Some(id)
+                    && (mode == Cleanup::Manual || since.is_some_and(|s| now - s >= 30. * 60.)) {
+                    close.push(id.to_owned());
+                    continue;
+                }
+            }
+        }
+        keep.push(t);
+    }
+    (keep, close)
+}
+
+// Commit the whole batch once. Closing tabs one by one from the same snapshot
+// can resurrect an earlier tab and can briefly select a page about to close.
+fn replace_tabs(state: &Value, rest: &[Value], next: Option<&str>) {
+    let mut heads = group_heads(rest, state);
+    let selected = next.and_then(|id| rest.iter().find(|t| tab_id(t) == id))
+        .or_else(|| rest.iter().find(|t| owner(t).is_empty())).or_else(|| rest.first());
+    if let Some(t) = selected { heads.insert(owner(t), tab_id(t)); }
+    let current = json!(selected.map(tab_id));
+    let group = selected.map(owner).unwrap_or("");
+    let map = json!(heads);
+    ab::set("browser_tabs", rest);
+    if state["browser_cur"] != current { ab::set("browser_cur", current); }
+    if state["browser_group"] != group { ab::set("browser_group", group); }
+    if state["browser_group_cur"] != map { ab::set("browser_group_cur", map); }
+}
+
+fn cleanup(mode: Cleanup) {
+    let ctx = ab::context();
+    let state = &ctx["state"];
+    let list = state["browser_tabs"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let (rest, close) = sweep(&ctx, list, mode);
+    if rest != list {
+        if rest.len() == list.len() && mode == Cleanup::Idle {
+            ab::set("browser_tabs", rest);
+        } else {
+            replace_tabs(state, &rest, state["browser_cur"].as_str());
+        }
+        for id in &close { ab::run(json!({"do":"browser.close","tab":id})); }
+    }
+    if mode == Cleanup::Manual {
+        ab::notify(match close.len() {
+            0 => "No unused agent tabs to close".to_string(),
+            1 => "Closed 1 unused agent tab".to_string(),
+            n => format!("Closed {n} unused agent tabs"),
+        });
     }
 }
+
+fn toggle_pin(id: &str) {
+    let mut list = tabs();
+    let Some(t) = list.iter_mut().find(|t| tab_id(t) == id) else { return };
+    let Some(o) = t.as_object_mut() else { return };
+    o.remove("idle_since");
+    if o.remove("pinned") != Some(json!(true)) { o.insert("pinned".into(), json!(true)); }
+    ab::set("browser_tabs", list);
+}
+
 
 // ---- Import from Chrome ----
 
@@ -673,6 +777,17 @@ fn init() {
             }
         }
     });
+    ab::action("browser.cleanup", |_, _| cleanup(Cleanup::Manual));
+    ab::action("browser.toggle_pin", |args, _| {
+        if let Some(id) = args["id"].as_str().map(str::to_string).or_else(cur) {
+            toggle_pin(&id);
+        }
+    });
+    ab::on("chat.closed", |ev, _| {
+        if let Some(chat) = ev["id"].as_str().filter(|id| !id.is_empty()) {
+            cleanup(Cleanup::Closed(chat));
+        }
+    });
     ab::action("browser.close_tab", |args, _| {
         if let Some(id) = args["id"].as_str().map(str::to_string).or_else(cur) {
             close_tab(&id);
@@ -800,16 +915,13 @@ fn init() {
         }
         let list: Vec<Value> = tabs().into_iter().map(|mut t| {
             if t["id"].as_str() == Some(tab.as_str()) {
+                t.as_object_mut().unwrap().remove("idle_since");
                 if chat.is_empty() { t.as_object_mut().unwrap().remove("chat"); } else { t["chat"] = json!(chat); }
             }
             t
         }).collect();
-        ab::set("browser_tabs", Value::Array(list));
-        ab::set("browser_cur", json!(tab));
-        ab::set("browser_group", json!(chat));
-        let mut m = st()["browser_group_cur"].as_object().cloned().unwrap_or_default();
-        m.insert(chat.clone(), json!(tab));
-        ab::set("browser_group_cur", Value::Object(m));
+        if !list.iter().any(|t| tab_id(t) == tab) { return; }
+        replace_tabs(&st(), &list, Some(&tab));
         // It was linked on purpose: an earlier close of this agent's tab no longer holds it back.
         if !chat.is_empty() {
             let mut d = st()["browser_dismissed"].as_object().cloned().unwrap_or_default();
@@ -845,35 +957,7 @@ fn init() {
         ab::every(250, follow_selection);
         ab::every(4000, || {
             watch_servers();
-            tidy();
-            remember();
+            cleanup(Cleanup::Idle);
         });
     });
-}
-
-// Each tab's current address is kept (`last`), so a restart reopens tabs where they were; and its page's
-// icon (`icon`, a file), so a tab that hasn't loaded yet still shows it.
-fn remember() {
-    let pages = ab::context()["browser"]["tabs"].clone();
-    let mut changed = false;
-    let next: Vec<Value> = tabs().into_iter().map(|mut t| {
-        let now = t["id"].as_str().and_then(|id| pages[id]["url"].as_str()).filter(|u| !u.is_empty() && *u != "about:blank" && !u.starts_with("data:")).map(str::to_string);
-        if let Some(u) = now {
-            if t["last"].as_str() != Some(u.as_str()) {
-                t["last"] = json!(u);
-                changed = true;
-            }
-        }
-        let icon = t["id"].as_str().and_then(|id| pages[id]["favicon"].as_str()).filter(|f| !f.is_empty()).map(str::to_string);
-        if let Some(f) = icon {
-            if t["icon"].as_str() != Some(f.as_str()) {
-                t["icon"] = json!(f);
-                changed = true;
-            }
-        }
-        t
-    }).collect();
-    if changed {
-        ab::set("browser_tabs", Value::Array(next));
-    }
 }

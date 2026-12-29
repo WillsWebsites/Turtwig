@@ -6,6 +6,9 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// A pre-delivery refusal. Keep the exact wire value for clients talking to older daemons.
+pub const MODEL_CHANGE_BUSY: &str = "The model change is saved. Wait for this turn to finish before sending the next message.";
+
 pub fn delivery_id() -> String {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();

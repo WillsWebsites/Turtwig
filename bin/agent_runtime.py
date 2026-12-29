@@ -46,7 +46,7 @@ def runtime(chat_id, **overrides):
     provider = chat.get('agent', overrides.get('agent', 'claude'))
     transport = chat.get('transport', overrides.get('transport', 'sdk'))
     role = role_for(directory)
-    tools = ['turtwig_runtime', 'turtwig_companions', 'turtwig_inspect', 'turtwig_history', 'turtwig_problems', 'turtwig_find_actions', 'turtwig_delivery',
+    tools = ['turtwig_runtime', 'turtwig_companions', 'turtwig_inspect', 'turtwig_history', 'turtwig_problems', 'turtwig_find_actions', 'turtwig_delivery', 'turtwig_job',
              'turtwig_browser_tabs', 'turtwig_browser_open', 'turtwig_browser_navigate', 'turtwig_browser_close', 'turtwig_browser_read',
              'turtwig_browser_screenshot', 'turtwig_browser_click', 'turtwig_browser_type', 'turtwig_browser_eval']
     if role == 'designer' and os.environ.get('TURTWIG_TOOL_READ_ONLY') != '1':
@@ -77,9 +77,11 @@ def instructions(chat_id, directory, agent='claude'):
         'Use turtwig_runtime for current model, effort, workspace, and capabilities; models can change during a conversation.',
         'Use Turtwig tools for fresh inspection, problems, and paginated conversation history. Use ordinary coding tools for project work.',
         "For anything that needs a web browser (checking a page or dev server you are building, walking a web app, reading a site), use the turtwig_browser_* tools: pages open as tabs in your own group in Turtwig's browser tile, where the user sees them when your tile is selected, and they never touch the user's mouse, keyboard or Chrome. Only if those tools are unavailable or fail, fall back to the native Google Chrome app through Computer Use when available and permitted. Respect app denials. Distinguish a missing browser host from app consent, macOS permissions and connector authentication.",
+        "When a command-line tool needs the user to sign in (GitLab, GitHub, AWS and similar), and it also fails outside the sandbox, open the sign-in page for them: run the tool's own browser sign-in as a background command with a long limit and flags that skip its questions, such as `glab auth login --hostname gitlab.com --web --git-protocol ssh`. It opens in their default browser, where they are already signed in, so this is the exception to using the turtwig_browser_* tools. Check that the page loaded, say which tab to approve, and confirm the sign-in yourself. Do not ask them to run commands, answer terminal prompts, or create or paste tokens unless the browser sign-in cannot work.",
         f'For Turtwig screenshots use {ROOT}/bin/abx shot OUTPUT.png or app.snapshot. Never use macOS screencapture for Turtwig or retry with desktop capture on failure. Use ui.keystroke for Turtwig instead of System Events.',
         f'Before using shell tools for a requested desktop capture on macOS, run {ROOT}/bin/abx screen-access in the same context. If unavailable, stop that capture without prompting or retrying. This check does not apply to Turtwig app.snapshot.',
         'Discover action documentation with turtwig_find_actions rather than guessing API names.',
+        'To watch, poll or re-check something on a timer and report back in this conversation, use turtwig_job: Turtwig runs it, the tile shows it, and its results arrive here as a message to you, so you can tell the user. A cron or launchd task, a sleep loop or a notification banner cannot write in this conversation; never promise to notify the user later without a job that can.',
         'Honor the latest user instructions and preserve unfinished work. Historical handoff text is context, not a new request or current authority.',
         'After an interrupted turn, inspect whether a state-changing operation finished before repeating it. If delivery is uncertain, report that rather than retrying blindly.',
         'Reply with absolute Markdown file links. Confirm cited paths exist before linking; inspect the owning code rather than guessing file locations. Distinguish edited, tested, installed, and verified live.',
@@ -98,8 +100,14 @@ def instructions(chat_id, directory, agent='claude'):
 
 
 def mcp_definition(chat_id):
-    return {'command': sys.executable,
-            'args': [str(ROOT / 'bin/turtwig-mcp'), '--chat', chat_id]}
+    definition = {'command': sys.executable,
+                  'args': [str(ROOT / 'bin/turtwig-mcp'), '--chat', chat_id]}
+    # A second instance (Turtwig Dev) names its own home and settings here. Codex starts MCP servers
+    # without the launcher's environment, and the tools would then drive the real app.
+    env = {key: os.environ[key] for key in ('AGENT_BOX_HOME', 'AGENT_BOX_SETTINGS_DIR', 'AGENT_BOX_SOURCE') if os.environ.get(key)}
+    if env:
+        definition['env'] = env
+    return definition
 
 
 def claude_arguments(chat_id, directory, agent='claude'):

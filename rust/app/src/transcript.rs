@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod widgets;
+
 /** How session lines turn into items, from settings `chat.show`, `chat.labels`, `chat.tools`,
 `chat.tool_names`, `chat.pending`, and `chat.summary_chars`; `set_options` applies them (to lines read
 after, not ones already shown). */
@@ -260,6 +262,57 @@ fn same_reply(live: &Value, e: &Value) -> bool {
     matches!((text(live), text(e)), (Some(a), Some(b)) if a == b)
 }
 
+/** The live reply to show when `new` arrives while `old`, the same reply (by message id), is showing.
+The streamed reply restates itself from its first block each time, so it simply replaces what is shown
+(None). But a finished reply is also reported one block at a time, each as a message of its own: shown
+alone, its tool call would take its text off the screen until the session file's copy arrives, and
+anyone reading that text lost their place. Such a block joins the ones already shown. */
+fn join_live(old: &Value, new: &Value) -> Option<Value> {
+    let id = |v: &Value| v.pointer("/message/id").and_then(Value::as_str).map(str::to_string);
+    if id(old)? != id(new)? {
+        return None;
+    }
+    let was = old.pointer("/message/content")?.as_array()?;
+    let now = new.pointer("/message/content")?.as_array()?;
+    if was.is_empty() || now.is_empty() {
+        return None;
+    }
+    // The same block: a tool call by its id; text (or thinking) when one continues the other.
+    let same = |a: &Value, b: &Value| {
+        let kind = a.get("type").and_then(Value::as_str);
+        if kind != b.get("type").and_then(Value::as_str) {
+            return false;
+        }
+        match kind {
+            Some("tool_use") => a.get("id") == b.get("id"),
+            Some(k @ ("text" | "thinking")) => {
+                let (x, y) = (a.get(k).and_then(Value::as_str).unwrap_or(""), b.get(k).and_then(Value::as_str).unwrap_or(""));
+                x.starts_with(y) || y.starts_with(x)
+            }
+            _ => a == b,
+        }
+    };
+    let content: Vec<Value> = if same(&was[0], &now[0]) {
+        if now.len() >= was.len() {
+            return None;
+        }
+        // Restated with fewer blocks (the first block on its own): the later ones stay.
+        now.iter().chain(&was[now.len()..]).cloned().collect()
+    } else {
+        let mut all: Vec<Value> = was.clone();
+        for block in now {
+            match all.iter_mut().find(|b| same(b, block)) {
+                Some(b) => *b = block.clone(),
+                None => all.push(block.clone()),
+            }
+        }
+        all
+    };
+    let mut joined = new.clone();
+    *joined.pointer_mut("/message/content")? = Value::Array(content);
+    Some(joined)
+}
+
 /** A reply that says there's nothing new (ends in `chat.quiet_reply`). */
 pub fn is_quiet(text: &str) -> bool {
     let o = options();
@@ -299,6 +352,9 @@ pub struct Transcript {
     pub(crate) live: Option<(usize, Value)>,
     // File updates can beat the last streaming event, even across intervening tools.
     saved_replies: HashSet<String>,
+    automation_titles: HashMap<String, String>,
+    // A reply can arrive in the first page before the tool calls naming its tasks.
+    automation_replies: Vec<(usize, String)>,
     last_idless_reply: Option<Value>,
 }
 
@@ -358,10 +414,12 @@ impl Transcript {
     /** Shows (or replaces) the reply an SDK chat is writing, as a transcript entry with `live: true`; None
     ends it. The file's finished copy takes its place when `append` brings it. */
     pub fn set_live(&mut self, message: Option<&Value>) {
-        if let Some((start, _)) = self.live.take() {
-            self.truncate_live(start);
+        let shown = self.live.take();
+        if let Some((start, _)) = &shown {
+            self.truncate_live(*start);
         }
-        if let Some(m) = message {
+        let joined = shown.as_ref().zip(message).and_then(|((_, old), new)| join_live(old, new));
+        if let Some(m) = joined.as_ref().or(message) {
             let saved = m.pointer("/message/id").and_then(Value::as_str).is_some_and(|id| {
                 self.saved_replies.contains(id) || (id.starts_with("msg_")
                     && self.last_idless_reply.as_ref().is_some_and(|e| same_reply(m, e)))
@@ -389,6 +447,7 @@ impl Transcript {
             return;
         }
         self.items.truncate(start);
+        self.automation_replies.retain(|(i, _)| *i < start);
         self.times.retain(|i, _| *i < start);
         self.tool_index.retain(|_, i| *i < start);
         self.echoes.retain(|(_, i)| *i < start);
@@ -559,6 +618,11 @@ impl Transcript {
             return;
         }
         self.items.remove(at);
+        self.automation_replies.retain_mut(|(i, _)| {
+            if *i == at { return false; }
+            if *i > at { *i -= 1; }
+            true
+        });
         if let Some((start, _)) = &mut self.live {
             if at < *start { *start -= 1; }
         }
@@ -612,10 +676,23 @@ impl Transcript {
         let shift = older.items.len();
         if let Some((start, _)) = &mut self.live { *start += shift; }
         self.saved_replies.extend(older.saved_replies);
+        let has_titles = !older.automation_titles.is_empty();
+        for (id, title) in older.automation_titles {
+            self.automation_titles.entry(id).or_insert(title);
+        }
         for i in self.tool_index.values_mut().chain(self.echoes.iter_mut().map(|e| &mut e.1)) {
             *i += shift;
         }
         self.tool_index.extend(older.tool_index);
+        for (index, source) in &mut self.automation_replies {
+            if has_titles {
+                if let Some(Item::Assistant { text }) = self.items.get_mut(*index) {
+                    *text = widgets::render(source, &self.automation_titles);
+                }
+            }
+            *index += shift;
+        }
+        self.automation_replies.extend(older.automation_replies);
         self.times = std::mem::take(&mut self.times).into_iter().map(|(i, t)| (i + shift, t)).chain(older.times).collect();
         older.items.append(&mut self.items);
         self.items = older.items;
@@ -728,11 +805,22 @@ impl Transcript {
                 }
             }
             "assistant" => {
+                if let Some(titles) = e.get("automation_titles").and_then(Value::as_object) {
+                    for (id, title) in titles {
+                        if let Some(title) = title.as_str() {
+                            self.automation_titles.insert(id.clone(), title.to_owned());
+                        }
+                    }
+                }
                 for b in content.as_array().into_iter().flatten() {
                     match b.get("type").and_then(Value::as_str) {
                         Some("text") => {
-                            let text = b["text"].as_str().unwrap_or("").to_string();
+                            let source = b["text"].as_str().unwrap_or("");
+                            let text = widgets::render(source, &self.automation_titles);
                             if !text.trim().is_empty() {
+                                if source.contains('\u{e200}') && source.contains("display_automation") {
+                                    self.automation_replies.push((self.items.len(), source.to_owned()));
+                                }
                                 self.items.push(Item::Assistant { text });
                             }
                         }
@@ -1031,6 +1119,30 @@ mod paging_tests {
         assert_eq!(t.items.len(), 4);
         t.set_live(None);
         assert_eq!(t.items.len(), 3);
+    }
+
+    #[test]
+    fn a_finished_replys_tool_call_does_not_take_its_text_off_the_screen() {
+        let mut t = Transcript::default();
+        t.append(0, &[serde_json::json!({"type": "user", "message": {"role": "user", "content": "hi"}})]);
+        let reply = |content: serde_json::Value| serde_json::json!({"type": "assistant", "live": true, "message": {"id": "m1", "role": "assistant", "content": content}});
+        let text = serde_json::json!({"type": "text", "text": "Here is the list you asked for."});
+        let tool = |input: serde_json::Value| serde_json::json!({"type": "tool_use", "id": "t1", "name": "Bash", "input": input});
+        // As streamed: the text, then the tool call taking shape.
+        t.set_live(Some(&reply(serde_json::json!([{"type": "text", "text": "Here is the"}]))));
+        t.set_live(Some(&reply(serde_json::json!([text.clone(), tool(serde_json::json!({}))]))));
+        assert_eq!(t.items.len(), 3, "user, text, tool");
+        // Then the finished reply, a block at a time: the text alone, then the tool call alone.
+        t.set_live(Some(&reply(serde_json::json!([text.clone()]))));
+        assert_eq!(t.items.len(), 3, "the tool call stays while the text is restated");
+        t.set_live(Some(&reply(serde_json::json!([tool(serde_json::json!({"command": "ls"}))]))));
+        assert_eq!(t.items.len(), 3, "the text stays when the tool call comes on its own");
+        assert!(matches!(&t.items[1], Item::Assistant { text } if text == "Here is the list you asked for."));
+        assert!(matches!(&t.items[2], Item::Tool { id, .. } if id == "t1"));
+        // The next reply (another id) starts clean.
+        t.set_live(Some(&serde_json::json!({"type": "assistant", "live": true, "message": {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "Next."}]}})));
+        assert_eq!(t.items.len(), 2);
+        assert!(matches!(&t.items[1], Item::Assistant { text } if text == "Next."));
     }
     use serde_json::json;
 

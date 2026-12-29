@@ -328,6 +328,28 @@ mod tests {
     }
 
     #[test]
+    fn grid_close_does_not_fall_through_to_the_previous_worktree_chat() {
+        use crate::ui::expr::{to_val, Exprs};
+        let mut base: serde_json::Value = serde_json_lenient::from_str(super::DEFAULTS).unwrap();
+        let grid = serde_json_lenient::from_str(include_str!("../../../user-settings/settings.jsonc")).unwrap();
+        super::merge(&mut base, grid, "");
+        let e = Exprs::default();
+        for (id, expected) in [("term:t1", "tiles.close_selected"), ("agent", "tiles.close_selected"), ("term:browser", "browser.close_tab")] {
+            let ctx = to_val(&json!({"state":{"tile_slots":{id:0}, "tab_sel":{"work":id}}, "selected":{"chat":{"id":"previous"}}}));
+            // GPUI can invoke both the keystroke interceptor and the window key listener.
+            for early in [true, false] {
+                let binding = base["keys"].as_array().unwrap().iter().rev().find(|k| {
+                    k["key"] == "cmd-w" && (k["before_input"] == true) == early
+                        && k["if"].as_str().is_none_or(|cond| e.truthy(cond, &ctx))
+                });
+                let action = binding.map(|k| k["do"].clone()).unwrap_or_default();
+                assert_eq!(action, if early { json!(expected) } else { json!(null) }, "{id}");
+            }
+        }
+        assert!(e.errors.borrow().is_empty());
+    }
+
+    #[test]
     fn local_setup_replaces_the_workspace_checks() {
         let mut base: serde_json::Value = serde_json_lenient::from_str(include_str!("../default-settings.jsonc")).unwrap();
         let local = serde_json_lenient::from_str(include_str!("../../../user-settings/settings.jsonc")).unwrap();

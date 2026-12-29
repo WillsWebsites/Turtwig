@@ -43,6 +43,7 @@ class PersonalProjects(Config):
         self.assertEqual(set(abxcfg.repos()), {"app", "redo"})
         self.assertEqual(abxcfg.default_repo(), "app")
         self.assertEqual(abxcfg.repo_of(Path.home() / "Personal/My App"), "app")
+        self.assertEqual(abxcfg.repo_of("~/Personal/My App"), "app")
         self.assertIsNone(abxcfg.worktree_tool("redo"))
         self.assertNotIn("forge_project", abxcfg.repos()["redo"])
 

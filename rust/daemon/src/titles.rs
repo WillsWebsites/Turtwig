@@ -52,6 +52,10 @@ has one wins; each kind's latest) read from the transcript, or `{index, id, fiel
 naming sessions). */
 pub fn title(chat: &Value, agent: &str, transcript: Option<&Path>) -> Option<String> {
     let spec = crate::agents::get(agent, "title")?;
+    title_from_spec(chat, &spec, transcript)
+}
+
+fn title_from_spec(chat: &Value, spec: &Value, transcript: Option<&Path>) -> Option<String> {
     let clean = |t: &str| Some(t.trim().to_string()).filter(|t| !t.is_empty());
     if let Some(records) = spec.get("records").and_then(Value::as_array) {
         let kinds: Vec<(String, String)> = records
@@ -128,16 +132,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.jsonl");
         std::fs::write(&p, "{\"type\":\"user\",\"message\":{}}\n{\"type\":\"ai-title\",\"aiTitle\":\"First idea\"}\n").unwrap();
-        crate::config::set(json!({"agents": {"claude": {"title": {"records": [{"type": "custom-title", "field": "customTitle"}, {"type": "ai-title", "field": "aiTitle"}]}}}}));
+        let spec = json!({"records": [{"type": "custom-title", "field": "customTitle"}, {"type": "ai-title", "field": "aiTitle"}]});
         let chat = json!({"id": "x"});
-        assert_eq!(super::title(&chat, "claude", Some(&p)).as_deref(), Some("First idea"));
+        assert_eq!(super::title_from_spec(&chat, &spec, Some(&p)).as_deref(), Some("First idea"));
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
         use std::io::Write;
         writeln!(f, "{{\"type\":\"ai-title\",\"aiTitle\":\"Better idea\"}}").unwrap();
-        assert_eq!(super::title(&chat, "claude", Some(&p)).as_deref(), Some("Better idea"));
+        assert_eq!(super::title_from_spec(&chat, &spec, Some(&p)).as_deref(), Some("Better idea"));
         writeln!(f, "{{\"type\":\"custom-title\",\"customTitle\":\"Mine\"}}").unwrap();
         writeln!(f, "{{\"type\":\"ai-title\",\"aiTitle\":\"Later idea\"}}").unwrap();
-        assert_eq!(super::title(&chat, "claude", Some(&p)).as_deref(), Some("Mine"));
+        assert_eq!(super::title_from_spec(&chat, &spec, Some(&p)).as_deref(), Some("Mine"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

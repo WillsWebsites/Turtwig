@@ -11,6 +11,7 @@ Every page answers the Chrome DevTools Protocol two ways: from inside the app (`
 (`browser.debug_port`; Playwright's connectOverCDP, chrome://inspect), where each tab is a page target. */
 
 use cef::*;
+mod fastpass;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -122,10 +123,8 @@ wrap_app! {
                 return;
             }
             let Some(line) = command_line else { return };
-            // A tab that isn't showing keeps working at full speed: agents drive theirs in the background.
-            for switch in ["disable-background-timer-throttling", "disable-renderer-backgrounding", "disable-backgrounding-occluded-windows"] {
-                line.append_switch(Some(&CefString::from(switch)));
-            }
+            // Use Chromium's normal throttling for idle hidden tabs. Browser commands
+            // unhide the target's clipped view without showing it to the user.
             // No Keychain: macOS asks to allow the access (a system dialog over everything) whenever it
             // doesn't recognise the build that made the item.
             if MOCK_KEYCHAIN.load(Ordering::SeqCst) {
@@ -162,6 +161,13 @@ wrap_client! {
     struct TurtwigClient;
 
     impl Client {
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(fastpass::FastPassPermissions::new())
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(fastpass::FastPassNavigation::new())
+        }
+
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(TurtwigDisplay::new())
         }
@@ -423,6 +429,8 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = target_url.map(CefString::to_string).unwrap_or_default();
+            let mut browser = browser;
+            if fastpass::handoff(browser.as_deref_mut(), _frame, &url) { return 1; }
             let tab = id_of(browser).and_then(tab_of);
             crate::webview::event("browser.new_window", json!({"tab": tab, "url": url}));
             1
@@ -437,6 +445,7 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(id) = id_of(browser) {
+                fastpass::close(id);
                 PAGES.with(|p| p.borrow_mut().remove(&id));
                 BROWSERS.with(|b| b.borrow_mut().remove(&id));
                 OBSERVERS.with(|o| o.borrow_mut().remove(&id));
@@ -657,6 +666,8 @@ pub fn init(profile: &std::path::Path, port: u16, keychain: Option<&str>) -> boo
         return false;
     }
     DEBUG_PORT.store(port as i64, Ordering::SeqCst);
+    // open_main starts daemon connectors before the pump's first timer tick.
+    protect_before_spawn();
     STARTED.store(true, Ordering::SeqCst);
     stay_awake();
     true
@@ -683,40 +694,75 @@ fn stay_awake() {
 
 /** Chromium's DevTools port is a listening socket every program this app starts would inherit (the
 daemon outlives the app, so it kept the port after the app quit and the next app couldn't take it back on
-IPv4). Marks it close-on-exec, once Chromium has opened it. True once done (or nothing to do). */
-fn protect_debug_socket() -> bool {
+IPv4). Marks it close-on-exec, as soon as Chromium has opened it. */
+pub(crate) fn protect_before_spawn() {
     let port = DEBUG_PORT.load(Ordering::SeqCst);
-    if port <= 0 {
-        return true;
+    if port > 0 && !SOCKET_PROTECTED.load(Ordering::SeqCst) && protect_debug_socket(port as u16) {
+        SOCKET_PROTECTED.store(true, Ordering::SeqCst);
     }
+}
+
+fn protect_debug_socket(port: u16) -> bool {
     let mut found = false;
     for fd in 3..512 {
         unsafe {
-            let mut accepting: libc::c_int = 0;
-            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ACCEPTCONN, (&mut accepting as *mut libc::c_int).cast(), &mut len) != 0 || accepting == 0 {
-                continue;
-            }
+            // Darwin returns ENOPROTOOPT for getsockopt(SO_ACCEPTCONN).
+            // Identify the loopback TCP endpoint by its bound address instead.
             let mut addr: libc::sockaddr_storage = std::mem::zeroed();
             let mut alen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             if libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_storage).cast(), &mut alen) != 0 {
                 continue;
             }
             let at = match addr.ss_family as libc::c_int {
-                libc::AF_INET => u16::from_be((*(&addr as *const libc::sockaddr_storage as *const libc::sockaddr_in)).sin_port),
-                libc::AF_INET6 => u16::from_be((*(&addr as *const libc::sockaddr_storage as *const libc::sockaddr_in6)).sin6_port),
+                libc::AF_INET => {
+                    let v4 = &*(&addr as *const libc::sockaddr_storage as *const libc::sockaddr_in);
+                    if !std::net::Ipv4Addr::from(v4.sin_addr.s_addr.to_ne_bytes()).is_loopback() {
+                        continue;
+                    }
+                    u16::from_be(v4.sin_port)
+                }
+                libc::AF_INET6 => {
+                    let v6 = &*(&addr as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
+                    if !std::net::Ipv6Addr::from(v6.sin6_addr.s6_addr).is_loopback() {
+                        continue;
+                    }
+                    u16::from_be(v6.sin6_port)
+                }
                 _ => continue,
             };
-            if i64::from(at) == port {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            if at == port {
+                let mut kind: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&mut kind as *mut libc::c_int).cast(), &mut len) != 0 || kind != libc::SOCK_STREAM {
+                    continue;
                 }
-                found = true;
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == 0 {
+                    found = true;
+                }
             }
         }
     }
     found
+}
+
+#[cfg(test)]
+mod debug_socket_tests {
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn marks_both_loopback_families_close_on_exec() {
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = std::net::TcpListener::bind(addr).unwrap();
+            let fd = listener.as_raw_fd();
+            let port = listener.local_addr().unwrap().port();
+            // Simulate the descriptor Chromium creates without close-on-exec.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+            assert!(super::protect_debug_socket(port));
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        }
+    }
 }
 
 /** Gives Chromium its turn when it asked for one (and at least every 50 ms). Called often, from the main thread. */
@@ -729,8 +775,9 @@ pub fn pump() {
     if !SOCKET_PROTECTED.load(Ordering::SeqCst) && now >= NEXT_SCAN.load(Ordering::SeqCst) {
         // Twice a second, for half a minute at most (a port that never opened isn't worth more).
         NEXT_SCAN.store(now + 500, Ordering::SeqCst);
-        if protect_debug_socket() || now > 30_000 {
-            SOCKET_PROTECTED.store(true, Ordering::SeqCst);
+        protect_before_spawn();
+        if now > 30_000 || DEBUG_PORT.load(Ordering::SeqCst) == 0 {
+            NEXT_SCAN.store(i64::MAX, Ordering::SeqCst);
         }
     }
     if now < PUMP_DUE.load(Ordering::SeqCst) {

@@ -19,7 +19,7 @@ use crate::{GlobalState, TextSelection, text::TextViewStyle};
 
 /// Type for code block actions generator function.
 pub(crate) type CodeBlockActionsFn =
-    dyn Fn(&CodeBlock, &mut Window, &mut App) -> AnyElement + Send + Sync;
+    dyn Fn(&CodeBlock, AnyElement, &mut Window, &mut App) -> (AnyElement, AnyElement) + Send + Sync;
 
 pub(crate) type CodeBlockHighlighterFn =
     dyn Fn(&CodeBlock) -> Vec<(Range<usize>, gpui::HighlightStyle)> + Send + Sync;
@@ -344,14 +344,24 @@ impl TextView {
     ///
     /// The closure receives the [`CodeBlock`],
     /// and returns an element to display.
-    pub fn code_block_actions<F, E>(mut self, f: F) -> Self
+    pub fn code_block_actions<F, E>(self, f: F) -> Self
     where
         F: Fn(&CodeBlock, &mut Window, &mut App) -> E + Send + Sync + 'static,
         E: IntoElement,
     {
-        self.code_block_actions = Some(Arc::new(move |code_block, window, cx| {
-            f(&code_block, window, cx).into_any_element()
-        }));
+        self.code_block_with_body(move |code_block, body, window, cx| {
+            (body, f(code_block, window, cx).into_any_element())
+        })
+    }
+
+    /// Customize a fenced block's body and corner controls together. The original
+    /// body retains the source selection, syntax highlighting and reveal logic.
+    pub fn code_block_with_body<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&CodeBlock, AnyElement, &mut Window, &mut App) -> (AnyElement, AnyElement)
+            + Send + Sync + 'static,
+    {
+        self.code_block_actions = Some(Arc::new(f));
         self
     }
 
@@ -640,16 +650,19 @@ impl Element for TextView {
         } else {
             let default_format = self.format.unwrap_or(TextViewFormat::Markdown);
             let default_text = self.text.clone().unwrap_or_default();
+            let markdown_extensions = self.markdown_extensions.clone();
 
+            // Turtwig: parsed before this first layout, with this element's extensions.
             let state = window.use_keyed_state(
                 SharedString::from(format!("{}/state", self.id)),
                 cx,
                 move |_, cx| {
-                    if default_format == TextViewFormat::Markdown {
-                        TextViewState::markdown(default_text.as_str(), cx)
-                    } else {
-                        TextViewState::html(default_text.as_str(), cx)
-                    }
+                    TextViewState::for_element(
+                        default_format,
+                        default_text.as_str(),
+                        markdown_extensions,
+                        cx,
+                    )
                 },
             );
             self.state = Some(state.clone());
@@ -3681,6 +3694,120 @@ mod tests {
         assert!(
             (max - min) < 2.0,
             "list content total jittered while scrolling: min={min} max={max} totals={totals:?}"
+        );
+    }
+
+    /// Turtwig: a long message (over the background-parse threshold) in a virtual list, as in a
+    /// chat transcript. The list measures a row once as it nears the viewport and keeps that
+    /// height, so the row must have its real height on its very first layout. It used to measure
+    /// as empty until its background parse landed: scrolling up into it then jumped over the
+    /// whole message, and the scrollbar thumb changed size.
+    #[gpui::test]
+    fn long_markdown_row_is_measured_at_its_real_height_before_it_is_seen(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::text::MarkdownExtensions;
+        use gpui::{ListAlignment, ListOffset, ListState, list};
+
+        const ROWS: usize = 30;
+        const LONG_ROW: usize = 1;
+
+        struct ListRoot {
+            state: ListState,
+            long: SharedString,
+        }
+        impl Render for ListRoot {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let long = self.long.clone();
+                div().w(px(360.)).h(px(500.)).child(
+                    list(self.state.clone(), move |ix, _w, _cx| {
+                        let text = if ix == LONG_ROW {
+                            long.clone()
+                        } else {
+                            SharedString::from(format!("Short message {ix}."))
+                        };
+                        div()
+                            .w_full()
+                            .child(
+                                TextView::markdown(("md", ix as u64), text).markdown_extensions(
+                                    MarkdownExtensions::default().soft_breaks_as_newlines(true),
+                                ),
+                            )
+                            .into_any_element()
+                    })
+                    .size_full(),
+                )
+            }
+        }
+
+        // Single line breaks, as a typed message has: each is its own line only with the
+        // element's extensions, so the first layout must already be parsed with them.
+        let long: SharedString = (0..400)
+            .map(|line| format!("Line {line} of a long pasted prompt."))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into();
+        // Past the size a state parses on the spot when it is not created by an element.
+        assert!(long.len() > 4 * 1024);
+
+        cx.update(crate::init);
+        // Like a transcript: only rows near the viewport are measured.
+        let state = ListState::new(ROWS, ListAlignment::Top, px(800.));
+        let probe = state.clone();
+        // Reading just below the long row: it sits in the overdraw above the viewport.
+        probe.scroll_to(ListOffset {
+            item_ix: LONG_ROW + 1,
+            offset_in_item: px(0.),
+        });
+        let (_view, cx) = cx.add_window_view(|_w, _cx| ListRoot { state, long });
+        let cx: &mut VisualTestContext = cx;
+
+        // One frame, without letting background work finish first.
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        let above_before = f32::from(-probe.scroll_px_offset_for_scrollbar().y);
+
+        // The wheel scrolls up by 300 into the long row, before any background work.
+        probe.scroll_by(px(-300.));
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        let top = probe.logical_scroll_top();
+        assert_eq!(top.item_ix, LONG_ROW, "scrolling up lands in the long row");
+
+        // Let everything settle and compare with the row's final height.
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        let long_height = f32::from(
+            probe
+                .bounds_for_item(LONG_ROW)
+                .expect("the long row is drawn")
+                .size
+                .height,
+        );
+        assert!(
+            long_height > 4000.,
+            "the long row is far taller than the viewport: {long_height}"
+        );
+        assert!(
+            (above_before - long_height).abs() < long_height * 0.05 + 40.,
+            "the long row was measured at its real height while still off screen: \
+             {above_before} above the view, row height {long_height}"
+        );
+        let settled = probe.logical_scroll_top();
+        let offset = f32::from(settled.offset_in_item);
+        assert!(
+            settled.item_ix == LONG_ROW && (offset - (long_height - 300.)).abs() < 2.,
+            "300 up from the long row's end shows its last lines, not its start: \
+             row {} offset {offset}, row height {long_height}",
+            settled.item_ix
         );
     }
 }

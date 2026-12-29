@@ -6,8 +6,8 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -21,11 +21,52 @@ pub enum Incoming {
 type Pending = Arc<Mutex<HashMap<u64, flume::Sender<Result<Value>>>>>;
 
 /** Closes the connection for good when dropped (the window that owned it closed). */
-pub struct RemoteGuard(Arc<AtomicBool>);
+pub struct RemoteGuard(Arc<Mutex<Connection>>);
+
+// The reconnect loop runs one session at a time. Keep only its unreaped child,
+// never a detached watcher with a PID that could later belong to someone else.
+#[derive(Default)]
+struct Connection {
+    closed: bool,
+    child: Option<Child>,
+}
 
 impl Drop for RemoteGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        let mut connection = self.0.lock().unwrap();
+        connection.closed = true;
+        // Break the reader's blocking read. Only the worker waits for the child.
+        if let Some(child) = connection.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+struct SessionChild<'a>(&'a Mutex<Connection>);
+
+impl<'a> SessionChild<'a> {
+    fn attach(owner: &'a Mutex<Connection>, mut child: Child) -> Result<Self> {
+        let mut connection = owner.lock().unwrap();
+        if connection.closed {
+            // The owner disappeared during spawn.
+            drop(connection);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(anyhow!("connection closed"));
+        }
+        debug_assert!(connection.child.is_none());
+        connection.child = Some(child);
+        Ok(Self(owner))
+    }
+}
+
+impl Drop for SessionChild<'_> {
+    fn drop(&mut self) {
+        let current = self.0.lock().unwrap().child.take();
+        if let Some(mut child) = current {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -66,19 +107,19 @@ impl Mirrors {
 impl Remote {
     /** Connects to `spec`'s daemon with `path` as the process's PATH, reconnecting forever. */
     pub fn start(spec: crate::behavior::HostSpec, path: String) -> (Remote, flume::Receiver<Incoming>, RemoteGuard) {
-        let alive = Arc::new(AtomicBool::new(true));
+        let owner = Arc::new(Mutex::new(Connection::default()));
         let (out_tx, out_rx) = flume::unbounded::<String>();
         let (in_tx, in_rx) = flume::unbounded::<Incoming>();
         let pending: Pending = Arc::default();
         let errors: ErrLines = Arc::default();
         let mirrors = Mirrors::new();
         let remote = Remote { out: out_tx, pending: pending.clone(), next_id: Arc::new(AtomicU64::new(1)), errors: errors.clone(), mirrors: mirrors.clone() };
-        let flag = alive.clone();
+        let connection = owner.clone();
         std::thread::spawn(move || loop {
-            if !flag.load(Ordering::Relaxed) {
+            if connection.lock().unwrap().closed {
                 break;
             }
-            let err = session(&spec, &path, &out_rx, &mirrors, &in_tx, &pending, &flag, &errors);
+            let err = session(&spec, &path, &out_rx, &mirrors, &in_tx, &pending, &connection, &errors);
             for (_, waiter) in pending.lock().unwrap().drain() {
                 let _ = waiter.send(Err(anyhow!("disconnected")));
             }
@@ -91,7 +132,7 @@ impl Remote {
             let _ = in_tx.send(Incoming::Disconnected(why));
             std::thread::sleep(Duration::from_secs(spec.retry_secs));
         });
-        (remote, in_rx, RemoteGuard(alive))
+        (remote, in_rx, RemoteGuard(owner))
     }
 
     /** A connection to nothing: every call fails (for a host with no daemon configured). */
@@ -150,7 +191,7 @@ fn session(
     mirrors: &Mirrors,
     in_tx: &flume::Sender<Incoming>,
     pending: &Pending,
-    alive: &Arc<AtomicBool>,
+    connection: &Mutex<Connection>,
     errors: &ErrLines,
 ) -> anyhow::Error {
     let mut cmd = if spec.ssh_host.is_empty() {
@@ -166,6 +207,9 @@ fn session(
     // Not a fork with a pre_exec closure: forking this process (Chromium's threads and atfork handlers are in
     // it) can crash in the child. The debug port's socket is marked close-on-exec instead (chromium.rs), so
     // the daemon doesn't inherit it.
+    // The listener may have appeared since Chromium initialization, before the first pump.
+    // Do this in the parent, never in a pre_exec callback.
+    crate::chromium::protect_before_spawn();
     let child = cmd
         .env("PATH", path)
         .stdin(Stdio::piped())
@@ -194,23 +238,16 @@ fn session(
         });
     }
     let mut stdin = child.stdin.take().unwrap();
-    let pid = child.id();
-    let watch = alive.clone();
-    let every = Duration::from_millis(spec.watch_ms.max(50));
-    std::thread::spawn(move || {
-        while watch.load(Ordering::Relaxed) {
-            std::thread::sleep(every);
-        }
-        let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
-    });
     let stdout = child.stdout.take().unwrap();
+    let session_child = match SessionChild::attach(connection, child) {
+        Ok(guard) => guard,
+        Err(e) => return e,
+    };
     while out_rx.try_recv().is_ok() {}
     // Connected once the daemon answers, not once ssh starts: an ssh still trying to reach the box
     // isn't a connection. Id 0 matches no call, so the answer is dropped.
     let hello = encode(&Request { id: 0, call: Call::Hello { client: "agent-box-app".into() } });
     if let Err(e) = stdin.write_all(hello.as_bytes()).and_then(|_| stdin.flush()) {
-        let _ = child.kill();
-        let _ = child.wait();
         return e.into();
     }
     let mut answered = false;
@@ -218,10 +255,10 @@ fn session(
     let writer_rx = out_rx.clone();
     let mirrors = mirrors.clone();
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
-    std::thread::spawn(move || {
+    let writer = std::thread::spawn(move || {
         let mut write = |line: &str| stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).is_ok();
         let mut mirror_at = Instant::now();
-        loop {
+        while stop_rx.is_empty() {
             if let Ok(line) = writer_rx.try_recv() {
                 if !write(&line) {
                     break;
@@ -301,7 +338,52 @@ fn session(
         }
     };
     let _ = stop_tx.send(());
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(session_child);
+    // A previous writer must never consume a call intended for the next session.
+    let _ = writer.join();
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_disconnects_leave_no_child_in_the_guard() {
+        let owner = Arc::new(Mutex::new(Connection::default()));
+        let guard = RemoteGuard(owner.clone());
+        let spec = crate::behavior::HostSpec {
+            name: "test".into(), ssh_host: String::new(), daemon: "/usr/bin/false".into(),
+            ssh_options: Vec::new(), retry_secs: 0, compress: false,
+        };
+        let (_tx, rx) = flume::unbounded();
+        let (tx, _rx) = flume::unbounded();
+        let mirrors = Mirrors::new();
+        let pending = Pending::default();
+        let errors = ErrLines::default();
+        for _ in 0..64 {
+            let _ = session(&spec, "/usr/bin:/bin", &rx, &mirrors, &tx, &pending, &owner, &errors);
+            assert!(owner.lock().unwrap().child.is_none());
+        }
+        assert!(!owner.lock().unwrap().closed);
+        drop(guard);
+        assert!(owner.lock().unwrap().closed);
+    }
+
+    #[test]
+    fn close_interrupts_only_the_current_reader_and_rejects_a_late_spawn() {
+        let owner = Arc::new(Mutex::new(Connection::default()));
+        let guard = RemoteGuard(owner.clone());
+        let mut child = Command::new("/bin/sleep").arg("5").stdout(Stdio::piped()).spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let session = SessionChild::attach(&owner, child).unwrap();
+        let start = Instant::now();
+        drop(guard);
+        assert!(BufReader::new(stdout).fill_buf().unwrap().is_empty());
+        drop(session);
+        assert!(owner.lock().unwrap().child.is_none());
+        let late = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        assert!(SessionChild::attach(&owner, late).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
 }

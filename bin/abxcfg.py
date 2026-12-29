@@ -331,7 +331,7 @@ def primary(repo):
 
 def repo_of(directory):
     """The repo whose primary checkout is this folder."""
-    real = os.path.realpath(str(directory))
+    real = os.path.realpath(expand(directory))
     for key, r in repos().items():
         if r.get("primary") and os.path.realpath(expand(r["primary"])) == real:
             return key

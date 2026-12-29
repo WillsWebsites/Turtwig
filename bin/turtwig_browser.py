@@ -53,22 +53,52 @@ def read_frame(read):
 class DevTools:
     """One page's DevTools connection."""
 
+    # One preference per local app port. Always revalidate the exact tab on connect.
+    _preferred = {}
+
     def __init__(self, port, target, timeout=20):
-        self.sock = socket.create_connection(('localhost', port), timeout=timeout)
-        self.buf = b''
+        # After a relaunch, an older helper can still hold one loopback listener.
+        # A TCP connect alone doesn't prove it serves this page. Retry only the
+        # WebSocket upgrade, never a CDP command (which could already have run).
         self.n = 0
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall((f'GET /devtools/page/{target} HTTP/1.1\r\nHost: localhost:{port}\r\nUpgrade: websocket\r\n'
-                           f'Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
-        head = b''
-        while b'\r\n\r\n' not in head:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise ConnectionError('the browser closed the connection')
-            head += chunk
-        head, self.buf = head.split(b'\r\n\r\n', 1)
-        if b' 101 ' not in head.split(b'\r\n')[0] + b' ':
-            raise ConnectionError('the page is not available to DevTools (it may have closed)')
+        deadline = time.monotonic() + timeout
+        failures = []
+        first = self._preferred.get(port, '127.0.0.1')
+        for address in (first, '::1' if first == '127.0.0.1' else '127.0.0.1'):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                self.sock, self.buf = self._connect(address, port, target, min(left / 2, 1.0) if not failures else left)
+                self.sock.settimeout(timeout)
+                self._preferred[port] = address
+                return
+            except OSError as error:
+                failures.append(f'{address}: {error}')
+        raise ConnectionError('Turtwig could not connect to this browser tab (' + '; '.join(failures) + ').')
+
+    @staticmethod
+    def _connect(address, port, target, timeout):
+        sock = socket.create_connection((address, port), timeout=timeout)
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            sock.sendall((f'GET /devtools/page/{target} HTTP/1.1\r\nHost: localhost:{port}\r\nUpgrade: websocket\r\n'
+                          f'Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+            head = b''
+            while b'\r\n\r\n' not in head:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError('the browser closed the connection')
+                head += chunk
+                if len(head) > 65536:
+                    raise ConnectionError('invalid browser handshake')
+            head, buf = head.split(b'\r\n\r\n', 1)
+            if head.split(b'\r\n')[0].split()[1:2] != [b'101']:
+                raise ConnectionError('the page is not available to DevTools (it may have closed)')
+            return sock, buf
+        except BaseException:
+            sock.close()
+            raise
 
     def read(self, n, deadline):
         while len(self.buf) < n:
@@ -284,6 +314,8 @@ class Browser:
                 if not t['target']:
                     raise RuntimeError('That tab has no page yet; it loads when it is shown. Open the tab again with turtwig_browser_open.')
                 t['cursor_color'] = cursor_color(context, self.chat_id)
+                page = ((context.get('browser') or {}).get('tabs') or {}).get(tab) or {}
+                t['_parked'] = 'idle_hidden' in page and not t['shown']
                 return t, (context.get('browser') or {}).get('debug_port')
         mine = self.tabs_in(context, self.chat_id)
         if not mine:
@@ -294,6 +326,10 @@ class Browser:
         t, port = self.one(tab)
         if not port:
             raise RuntimeError("Turtwig's browser has no DevTools port (settings browser.debug_port is 0, or the browser engine isn't Chromium).")
+        # Ownership was checked by one(). Keep this view drawable for CDP without
+        # selecting its group. Older apps have no idle_hidden flag or wake action.
+        if t.get('_parked'):
+            self.app({'do': 'browser.wake', 'tab': tab})
         return t, DevTools(port, t['target'])
 
     def settle(self, tab, seconds=15):

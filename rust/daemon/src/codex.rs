@@ -69,6 +69,20 @@ fn failed(it: &Value) -> bool {
     matches!(it["status"].as_str(), Some("failed" | "declined" | "error"))
 }
 
+// The text part often says only "Action completed." Keep the names needed for
+// display_automation without forwarding prompts, headers or the entire result.
+fn automation_titles(result: &Value) -> Map<String, Value> {
+    let data = &result["structuredContent"];
+    let data = data.get("structuredContent").unwrap_or(data);
+    data.get("automation").into_iter().chain(data["automations"].as_array().into_iter().flatten())
+        .filter_map(|a| {
+            let id = a["id"].as_str()?;
+            let title = a["title"].as_str()?.trim();
+            (!title.is_empty() && id.len() <= 128).then(|| (id.to_owned(), json!(title.chars().take(160).collect::<String>())))
+        })
+        .collect()
+}
+
 fn item(it: &Value) -> Option<Value> {
     let s = |k: &str| it[k].as_str().unwrap_or("").to_string();
     let id = s("id");
@@ -138,7 +152,15 @@ fn item(it: &Value) -> Option<Value> {
             if out.is_empty() {
                 out = it["error"]["message"].as_str().or_else(|| it["error"].as_str()).unwrap_or("").to_string();
             }
-            tool(&id, &name, it["arguments"].clone(), out, failed(it) || r["isError"].as_bool() == Some(true))
+            let error = failed(it) || r["isError"] == true;
+            let mut entry = tool(&id, &name, it["arguments"].clone(), out, error)?;
+            if !error && name.starts_with("mcp__codex_apps__automations.") {
+                let titles = automation_titles(r);
+                if !titles.is_empty() {
+                    entry["automation_titles"] = Value::Object(titles);
+                }
+            }
+            Some(entry)
         }
         "WebSearch" => tool(&id, "WebSearch", json!({"query": s("query")}), String::new(), failed(it)),
         "SubAgentActivity" => {
@@ -241,6 +263,21 @@ mod tests {
         let e = entry(line);
         assert_eq!(e["type"], "user");
         assert_eq!(e["isCompactSummary"], true);
+    }
+
+    #[test]
+    fn carries_only_automation_titles_from_successful_results() {
+        let mut call = json!({"type":"McpToolCall","server":"codex_apps","tool":"automations.create",
+            "result":{"content":[{"type":"text","text":"Action completed."}],
+                "structuredContent":{"structuredContent":{"automation":{"id":"a","title":"Morning","prompt":"private"}}}}});
+        let e = entry(&done(call.clone()));
+        assert_eq!(e["automation_titles"], json!({"a":"Morning"}));
+        assert!(!e.to_string().contains("private"));
+        call["tool"] = json!("automations.peek");
+        call["result"]["structuredContent"] = json!({"automations":[{"id":"b","title":"Evening"},{"id":"a","title":"Morning"}]});
+        assert_eq!(entry(&done(call.clone()))["automation_titles"], json!({"a":"Morning","b":"Evening"}));
+        call["result"]["isError"] = json!(true);
+        assert!(entry(&done(call))["automation_titles"].is_null());
     }
 
     #[test]

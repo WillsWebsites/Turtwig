@@ -36,6 +36,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("input.focus", "{id, select?}: put typing in the `input` node with this id (select: true selects its text, ready to replace)"),
     ("browser.detach / browser.dock", "Move the browser between its grid tile and its own macOS window, keeping the existing pages."),
     ("browser.location", "Focus and select the detached browser address."),
+    ("browser.wake", "{tab}: resume a parked Chromium view for background automation without taking focus"),
     ("browser.navigate", "{tab, url}: open `url` in browser tab `tab` (a `webview` node's tab), making the tab if needed; `url` may be a bare host (localhost:3000, redo.com) or words to search for (settings `browser.search`, with {q})"),
     ("browser.back / browser.forward / browser.reload / browser.stop", "{tab}: move through or reload the tab's history (`browser.reload` with hard: true skips the cache)"),
     ("browser.zoom", "{tab, to?, by?}: page zoom (to: 1 is 100%; by: multiply)"),
@@ -68,6 +69,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("section.assign", "{path, section}: move a worktree into a section (null = out of it)"),
     ("worktree.delete", "{path}"),
     ("terminal.new", "{path?, id?, label?, command?, cwd?, host?}: a terminal tab under the worktree (a fresh shell, or `command`), in the worktree's folder on its machine unless cwd / host say otherwise"),
+    ("terminal.focus", "{path, id}: focus that exact shell if mounted, independent of the selected worktree"),
     ("terminal.select / terminal.close", "{path?, id}: show or close a terminal tab (the last one can't be closed); `.selected.terminals` lists them. Close also ends the shell of a `terminal` node drawn with that `id` (a tile) whether or not it's a tab"),
     ("shell.open", "{task, output, label?, path?}: a terminal tab following a background shell's output file"),
     ("subagent.open", "{chat, agent, label?}: open a subagent's conversation (read-only) as a tab next to its chat; `.selected.background` lists running ones"),
@@ -105,7 +107,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("spelling.correct", "{chat?, from, to, text}: replace the misspelled word at from..to (byte offsets, as `.spelling` gives them) with text"),
     ("spelling.learn / spelling.ignore", "{word}: add a word to the Mac's dictionary, or stop marking it until Turtwig quits"),
     ("composer.recall", "{chat?, by?: -1 | 1}: put an earlier message you sent back in the box (-1 older, 1 newer; past the newest empties it)"),
-    ("focus", "{area: composer | terminal | none, chat?}: put typing in a chat's message box or the selected worktree's terminal"),
+    ("focus", "{area: composer | terminal | none, chat?}: put typing in a chat's message box or the selected worktree's terminal. With area none, unless_tile releases focus only from another tile"),
     ("chat.attach_clipboard", "{chat?}: attach the files or image on the clipboard to a chat"),
     ("<a script action>", "any name a script registers with ab.action(name, fn) works as an action everywhere"),
     ("inspect.refresh", "write inspect.json now (`abx state` asks first; otherwise it's written every `inspect.interval_ms`)"),
@@ -398,33 +400,33 @@ impl Workspace {
                     self.call(Call::ChatKeys { chat_id: id, keys }, cx);
                 }
             }
-            "chat.close" if chat().is_some_and(|id| id.starts_with("sub:")) => {
-                if let Some(id) = chat() {
-                    self.sub_chats.retain(|(_, c)| c.id != id);
-                    self.opened.remove(&id);
-                    self.active_chat.retain(|_, c| c != &id);
-                    self.sync_selection(window, cx);
-                    changed = true;
-                }
-            }
             "chat.close" => {
                 if let Some(id) = chat() {
-                    self.closed.insert(id.clone());
-                    if self.state.get("companions").and_then(|v| v.get(&id)).is_some() { self.refresh_board(None,window,cx); }
+                    let closed_id = to_val(&json!(id));
                     self.opened.remove(&id);
                     self.active_chat.retain(|_, c| c != &id);
-                    let host = self.host_of_chat(&id);
-                    let local = self.local_host();
-                    if self.chat(&id).is_some_and(|c| self.is_local_host(&c.host)) && !self.remotes.contains_key(&local) {
-                        self.run_local(vec!["chat".into(), "stop".into(), id], window, cx);
-                    } else if self.is_local_host(&host) && self.settings.get("chat.close_on_mac").and_then(Value::as_str) != Some("stop") {
-                        // On the Mac, stopping only ends the turn; archiving closes super.engineering's tab
-                        // (and its process). The chat stays in History.
-                        self.call(Call::ChatArchive { chat_id: id }, cx);
+                    if id.starts_with("sub:") {
+                        self.sub_chats.retain(|(_, c)| c.id != id);
                     } else {
-                        self.call(Call::ChatStop { chat_id: id }, cx);
+                        self.closed.insert(id.clone());
+                        if self.state.get("companions").and_then(|v| v.get(&id)).is_some() {
+                            self.refresh_board(None, window, cx);
+                        }
+                        let host = self.host_of_chat(&id);
+                        let local = self.local_host();
+                        if self.chat(&id).is_some_and(|c| self.is_local_host(&c.host)) && !self.remotes.contains_key(&local) {
+                            self.run_local(vec!["chat".into(), "stop".into(), id], window, cx);
+                        } else if self.is_local_host(&host) && self.settings.get("chat.close_on_mac").and_then(Value::as_str) != Some("stop") {
+                            // On the Mac, stopping only ends the turn; archiving closes super.engineering's tab
+                            // (and its process). The chat stays in History.
+                            self.call(Call::ChatArchive { chat_id: id }, cx);
+                        } else {
+                            self.call(Call::ChatStop { chat_id: id }, cx);
+                        }
                     }
                     self.sync_selection(window, cx);
+                    // Views can drop the tile even while the daemon still lists the chat as alive.
+                    self.fire_event("chat.closed", vec![("id".into(), closed_id)], window, cx);
                     changed = true;
                 }
             }
@@ -540,9 +542,13 @@ impl Workspace {
                 if crate::webview::detached::dock(window) { self.poll_browser(window, cx); }
             }
             "browser.location" => crate::webview::detached::address_focus(),
-            "browser.navigate" | "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.zoom" | "browser.close" | "browser.focus" | "browser.blur" | "browser.eval" | "browser.snapshot" | "browser.cdp" | "browser.devtools" | "browser.set_cookies" | "browser.edit" | "browser.find" => {
+            "browser.wake" | "browser.navigate" | "browser.back" | "browser.forward" | "browser.reload" | "browser.stop" | "browser.zoom" | "browser.close" | "browser.focus" | "browser.blur" | "browser.eval" | "browser.snapshot" | "browser.cdp" | "browser.devtools" | "browser.set_cookies" | "browser.edit" | "browser.find" => {
                 let tab = s("tab").unwrap_or_default();
+                if !matches!(name, "browser.close" | "browser.blur" | "browser.set_cookies") {
+                    crate::webview::wake(&tab);
+                }
                 match name {
+                    "browser.wake" => {}
                     "browser.navigate" => {
                         let search = self.settings.text_at("browser.search", "https://www.google.com/search?q={q}");
                         crate::webview::navigate(&tab, &crate::webview::address(&s("url").unwrap_or_default(), &search), window);
@@ -639,14 +645,12 @@ impl Workspace {
                             if s("dir").as_deref() == Some("up") { -step } else { step }
                         }
                     };
-                    let follows = self.follow_mode() != "never";
                     if let Some(l) = self.lists.get_mut(&id) {
+                        l.forget_lost();
                         l.state.scroll_by(px(distance));
-                        // At the very end again: follow new messages, as a scroll to the end by hand does.
-                        if distance > 0. && l.state.is_scrolled_to_end() == Some(true) && follows {
-                            l.state.set_follow_mode(FollowMode::Tail);
-                            l.unseen = false;
-                        }
+                        // A downward key press can finish the last line, but a full 48pt step up stays detached.
+                        // Explicit distances stay precise. Up cancels any pending end check.
+                        l.end_margin = (distance > 0.).then(|| px(if a.contains_key("by") { 0. } else { 32. }));
                         self.notify_transcript(&id, cx);
                     }
                 }
@@ -871,6 +875,18 @@ impl Workspace {
                     self.set_state(format!("term_active:{path}"), Value::String(id));
                     self.set_state("bottom_tab".into(), Value::String("terminal".into()));
                     self.set_state("terminal_open".into(), Value::Bool(true));
+                }
+            }
+            "terminal.focus" => {
+                if let (Some(path), Some(id)) = (s("path"), s("id")) {
+                    if let Some(t) = self.terminals.get(&Workspace::term_key(&path, &id)) {
+                        let h = t.read(cx).focus_handle(cx);
+                        crate::webview::blur();
+                        if !h.is_focused(window) {
+                            h.focus(window, cx);
+                            cx.notify();
+                        }
+                    }
                 }
             }
             "terminal.select" => {
@@ -1609,6 +1625,13 @@ impl Workspace {
                 }
             }
             "focus" => {
+                // A click on tile chrome can leave another tile's composer
+                // focused. Never blur an input the click just focused.
+                if let Some(target) = s("unless_tile") {
+                    if self.focused_tile(window, cx).is_none_or(|id| id == target) || crate::webview::focused().is_some() {
+                        return;
+                    }
+                }
                 // Typing moves into the app: a page that had the keyboard gives it up.
                 crate::webview::blur();
                 self.focus_area_action(s("area").as_deref().unwrap_or("composer"), chat(), window, cx)

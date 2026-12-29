@@ -2233,28 +2233,35 @@ impl CodeBlock {
             .text_size(cx.theme().tokens.typography.mono_md.size)
             .line_height(relative(1.6))
             .relative()
-            .refine_style(&style.code_block())
-            .child(
-                Inline::new(
-                    self.state.clone(),
-                    vec![],
-                    fade_highlights(
-                        node_cx
-                            .code_block_highlighter
-                            .as_ref()
-                            .map(|highlighter| self.highlighted_styles(highlighter))
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(range, style)| (range, InlineHighlight::from(style)))
-                            .collect(),
-                        node_cx.stream_fades(leaf_key),
-                    ),
-                    node_cx.link_click_handler.clone(),
-                )
-                .range_backgrounds(node_cx.range_backgrounds(leaf_key).to_vec())
-                .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len())),
-            );
-        let actions = node_cx.code_block_actions.clone().map(|actions| {
+            .refine_style(&style.code_block());
+        let body = Inline::new(
+            self.state.clone(),
+            vec![],
+            fade_highlights(
+                node_cx
+                    .code_block_highlighter
+                    .as_ref()
+                    .map(|highlighter| self.highlighted_styles(highlighter))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(range, style)| (range, InlineHighlight::from(style)))
+                    .collect(),
+                node_cx.stream_fades(leaf_key),
+            ),
+            node_cx.link_click_handler.clone(),
+        )
+        .range_backgrounds(node_cx.range_backgrounds(leaf_key).to_vec())
+        .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len()))
+        .into_any_element();
+        let (body, actions) = match &node_cx.code_block_actions {
+            Some(render) => {
+                let (body, controls) = render(self, body, window, cx);
+                (body, Some(controls))
+            }
+            None => (body, None),
+        };
+        let block = block.child(body);
+        let actions = actions.map(|controls| {
             div()
                 .id("actions")
                 .absolute()
@@ -2262,7 +2269,7 @@ impl CodeBlock {
                 .right_2()
                 .bg(style.code_background())
                 .rounded(cx.theme().tokens.radius.md)
-                .child(actions(&self, window, cx))
+                .child(controls)
         });
         // The id scopes the caller's action ids per code block, so plain ids
         // like `"copy"` don't collide across blocks.

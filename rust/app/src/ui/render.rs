@@ -49,14 +49,15 @@ pub const NODE_TYPES: &[(&str, &str)] = &[
     ("row", "Children side by side."),
     ("column", "Children stacked."),
     ("stack", "Children layered on top of each other (later children on top); position them with `style.position: absolute`."),
-    ("scroll", "A scrolling container. `props.axis`: y (default) | x | both | none (held still). `props.scrollbar`: never (default) | scrolling | hover | always. `props.handle` names it for `ui.scroll` (default: its id). `props.virtual`: true builds only the children on screen (each `for` item is one row), for long lists; then `props.align` top | bottom (rows sit at the bottom when they don't fill it), `props.follow` (stay at the end as rows are added), `props.overdraw` (points drawn past each edge, 400); each row is a `region` unless `props.region_rows` is false."),
+    ("scroll", "A scrolling container. On macOS `props.hold_scroll`: “escape” or “f18” routes vertical wheel events here while held, including over native pages. Tapping Escape still sends Escape. `props.axis`: y (default) | x | both | none (held still). `props.scrollbar`: never (default) | scrolling | hover | always. `props.handle` names it for `ui.scroll` (default: its id). `props.virtual`: true builds only the children on screen (each `for` item is one row), for long lists; then `props.align` top | bottom (rows sit at the bottom when they don't fill it), `props.follow` (stay at the end as rows are added), `props.overdraw` (points drawn past each edge, 400); each row is a `region` unless `props.region_rows` is false."),
     ("text", "Text. `props.text` (templates allowed); a plain string node is shorthand for this. `props.selectable`: true lets it be selected and copied."),
     ("icon", "A Lucide icon. `props.name` (e.g. git-branch, panel-left, plus), `props.size` (points), `props.spin` (bool)."),
     ("image", "A picture, animated GIF/WebP, or video (mp4, mov, m4v, webm; muted, looping): `props.src` (a file: absolute, ~/, or relative to the settings folder; or an http(s) URL) and `props.fit` (cover, contain, fill, scale_down, none). Size it with `style`; settings `background` puts one behind the whole window."),
     ("logo", "The app's logo (settings `logo`) at `props.size` (24). Any `logo` key in props overrides it for this node, e.g. `{\"tile\": null}` for bare art."),
     ("spacer", "Takes the remaining space (grow 1)."),
     ("divider", "A 1-point line. `props.axis`: x (default, horizontal) | y."),
-    ("markdown", "Rendered Markdown. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it."),
+    ("system_usage", "macOS system CPU and RAM percentages, sampled every three seconds while displayed."),
+    ("markdown", "Rendered Markdown. Local file previews can set `props.file_path` for embedded images and screenshot links. `props.text`, `props.id` for a stable identity, `props.selectable` (default `chat.selectable`). Looks like settings `markdown` (same keys as `chat.markdown`, which it defaults to), with `props.markdown` over it."),
     ("select", "A dropdown: a button showing the chosen option that opens a menu of `props.options` ([values] or [{value, label}]) bound to `props.state` (or `props.value`), `props.placeholder` when nothing is chosen, `props.icon` (chevron-down). `on.change` gets `.value`. Look: `theme.select` and `style`. Agents: `ui.menu {id, item}` or `ui.click {id: \"ID:VALUE\"}`."),
     ("transcript", "The built-in chat transcript. `props.chat` (chat id; default the selected chat). Look: settings `chat`."),
     ("composer", "The built-in message box for a chat. `props.chat`, `props.placeholder`."),
@@ -380,6 +381,8 @@ impl Workspace {
                     .into_iter()
                     .collect()
             }
+            #[cfg(target_os = "macos")]
+            "system_usage" => vec![super::system_usage::element(&id, window, cx)],
             "markdown" => {
                 let text = value_text(props.get("text").unwrap_or(&Value::Null));
                 let mid = props.get("id").map(value_text).unwrap_or(id.clone());
@@ -388,7 +391,11 @@ impl Workspace {
                     md.get_or_insert_with(Map::new).extend(over.clone());
                 }
                 let selectable = props.get("selectable").and_then(Value::as_bool).unwrap_or(self.settings.chat.get("selectable").and_then(Value::as_bool) != Some(false));
-                let view = self.markdown_with(&mid, &text, md.as_ref(), selectable, &theme).into_any_element();
+                let mut text = text;
+                let images = props.get("file_path").and_then(Value::as_str).filter(|_| text.contains("]("))
+                    .map(|path| self.preview_images(path, &mut text, window, cx));
+                let view = self.markdown_with(&mid, &text, md.as_ref(), selectable, &theme);
+                let view = if let Some(apply) = images { apply(view) } else { view }.into_any_element();
                 vec![if selectable { selection_root(&id, view) } else { view }]
             }
             "transcript" => {
@@ -495,6 +502,10 @@ impl Workspace {
             let name = props.get("handle").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| id.clone());
             let h = self.scroll_handles.entry(name).or_default().clone();
             el = el.track_scroll(&h);
+            #[cfg(target_os = "macos")]
+            if let Some(key) = props.get("hold_scroll").and_then(Value::as_str) {
+                super::hold_scroll::bind(&id, key, &h, matches!(axis, "y" | "both"), window, cx);
+            }
             if let Some(mode) = scrollbar_mode(props.get("scrollbar")) {
                 if !st.contains_key("position") {
                     el = el.relative();

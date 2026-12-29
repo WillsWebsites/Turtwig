@@ -42,6 +42,12 @@ const MAX_COALESCED_UPDATES_PER_PARSE: usize = 64;
 // Preserve exact first-layout height for small documents while bounding the
 // amount of source parsed synchronously on the UI thread.
 const MAX_SYNC_FULL_REPLACE_BYTES: usize = 4 * 1024;
+// Turtwig: the state a `TextView` element creates for itself parses its text on the spot up to this
+// size, so the element's very first layout already has its real height (see `for_element`).
+// The parser takes about 1 ms per 5 KiB up to here (10 ms at this size) and grows faster than
+// the text beyond it (80 ms at 256 KiB, over a second at 1 MiB), so larger text still waits for
+// the background parser.
+const MAX_SYNC_ELEMENT_CREATE_BYTES: usize = 64 * 1024;
 // Repaint a streamed fade at about 30 fps, not at the display refresh rate.
 const STREAM_FADE_TICK: Duration = Duration::from_millis(33);
 
@@ -169,8 +175,47 @@ impl TextViewState {
         Self::new(TextViewFormat::Html, text, cx)
     }
 
+    /// Turtwig: the state a `TextView` element creates for itself (`TextView::markdown(id, text)`).
+    ///
+    /// It starts with the element's Markdown extensions, and its text is parsed here rather than
+    /// in the background (up to `MAX_SYNC_ELEMENT_CREATE_BYTES`), so the first layout has the
+    /// content's real height. A virtual list measures a row once, as it nears the viewport, and
+    /// keeps that height: text that was still unparsed then measured as an empty row, and
+    /// scrolling into it jumped. It also saves the second parse `set_markdown_extensions` ran on
+    /// the first layout whenever the element's extensions differ from the default.
+    pub(super) fn for_element(
+        format: TextViewFormat,
+        text: &str,
+        markdown_extensions: Arc<MarkdownExtensions>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            format,
+            text,
+            markdown_extensions,
+            MAX_SYNC_ELEMENT_CREATE_BYTES,
+            cx,
+        )
+    }
+
     /// Create a new TextViewState.
     fn new(format: TextViewFormat, text: &str, cx: &mut Context<Self>) -> Self {
+        Self::build(
+            format,
+            text,
+            Arc::default(),
+            MAX_SYNC_FULL_REPLACE_BYTES,
+            cx,
+        )
+    }
+
+    fn build(
+        format: TextViewFormat,
+        text: &str,
+        markdown_extensions: Arc<MarkdownExtensions>,
+        sync_limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let selection_adapter = TextViewSelectionAdapter::new(cx.entity().downgrade(), cx);
 
@@ -225,7 +270,7 @@ impl TextViewState {
             table_overlay: None,
             link_click_handler: None,
             image_source: None,
-            markdown_extensions: Arc::default(),
+            markdown_extensions,
             is_selecting: false,
             preserve_inline_selection: false,
             auto_scroll: AutoScroll::default(),
@@ -250,7 +295,7 @@ impl TextViewState {
             _parse_task,
             _receive_task,
         };
-        this.increment_update(&text, false, cx);
+        this.increment_update_within(&text, false, sync_limit, cx);
         this
     }
 
@@ -502,12 +547,24 @@ impl TextViewState {
     }
 
     fn increment_update(&mut self, text: &str, append: bool, cx: &mut Context<Self>) {
+        self.increment_update_within(text, append, MAX_SYNC_FULL_REPLACE_BYTES, cx);
+    }
+
+    /// [`Self::increment_update`], parsing a full replacement of up to `sync_limit` bytes here
+    /// instead of in the background.
+    fn increment_update_within(
+        &mut self,
+        text: &str,
+        append: bool,
+        sync_limit: usize,
+        cx: &mut Context<Self>,
+    ) {
         self.revision += 1;
         if !append {
             self.full_update_revision = self.revision;
             self.selection_revision = self.selection_revision.wrapping_add(1);
         }
-        let parse_synchronously = !append && text.len() <= MAX_SYNC_FULL_REPLACE_BYTES;
+        let parse_synchronously = !append && text.len() <= sync_limit;
         let update_options = UpdateOptions {
             revision: self.revision,
             append,

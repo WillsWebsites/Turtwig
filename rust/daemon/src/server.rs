@@ -47,12 +47,28 @@ impl Conn {
     }
 }
 
+#[derive(Default)]
+struct ModelWake {
+    pending: bool,
+    urgent: bool,
+    // A new provider process can be alive before initialize succeeds. Don't publish it as
+    // an open tile while the request is still waiting for the provider's acknowledgement.
+    starting: std::collections::HashSet<String>,
+}
+
+impl ModelWake {
+    fn visible(&self, mut chats: HashMap<String, sdk::Snapshot>) -> HashMap<String, sdk::Snapshot> {
+        for id in &self.starting { chats.remove(id); }
+        chats
+    }
+}
+
 struct Shared {
     conns: Mutex<Vec<Arc<Conn>>>,
     model: Mutex<Option<Model>>,
     states: Mutex<model::ChatStates>,
     last_seq: AtomicI64,
-    wake: (Mutex<bool>, Condvar),
+    wake: (Mutex<ModelWake>, Condvar),
     caches: Arc<model::Caches>,
     next_term: AtomicU64,
     sdk: Arc<sdk::Sdk>,
@@ -63,8 +79,12 @@ struct Shared {
 impl Shared {
     fn poke(&self) {
         let (m, c) = &self.wake;
-        *m.lock().unwrap() = true;
+        m.lock().unwrap().pending = true;
         c.notify_all();
+    }
+
+    fn visible_chats(&self) -> HashMap<String, sdk::Snapshot> {
+        self.wake.0.lock().unwrap().visible(self.sdk.snapshots())
     }
 
     fn apply_event(&self, e: &agent_box_protocol::HookEvent) {
@@ -91,7 +111,7 @@ pub fn run() -> anyhow::Result<()> {
         model: Mutex::new(None),
         states: Mutex::new(HashMap::new()),
         last_seq: AtomicI64::new(db::max_seq(&conn)),
-        wake: (Mutex::new(true), Condvar::new()),
+        wake: (Mutex::new(ModelWake { pending: true, ..Default::default() }), Condvar::new()),
         caches: Arc::new(model::Caches::default()),
         next_term: AtomicU64::new(1),
         sdk,
@@ -213,12 +233,17 @@ fn model_loop(shared: &Arc<Shared>) {
     {
         let (m, c) = &shared.wake;
         let mut woke = m.lock().unwrap();
-        if !*woke {
-            woke = c.wait_timeout(woke, config::ms("model_poll_ms", 2000)).unwrap().0;
+        if !woke.pending {
+            woke = c.wait_timeout_while(woke, config::ms("model_poll_ms", 2000), |w| !w.pending).unwrap().0;
         }
-        *woke = false;
+        // Keep coalescing ordinary events, but publish a ready agent immediately, even
+        // if it finished while another event's debounce was already running.
+        if !woke.urgent {
+            woke = c.wait_timeout_while(woke, config::ms("model_debounce_ms", 250), |w| !w.urgent).unwrap().0;
+        }
+        woke.pending = false;
+        woke.urgent = false;
     }
-    std::thread::sleep(config::ms("model_debounce_ms", 250));
     // Where `build_unwatched` is off (the Mac, where every build polls super.engineering), build only while
     // someone is watching.
     if !hosts::flag("build_unwatched", !cfg!(target_os = "macos"))
@@ -230,7 +255,7 @@ fn model_loop(shared: &Arc<Shared>) {
     // Keep the tile in place until its replacement session is ready. Other chats
     // continue to update, including while a provider is slow to initialize.
     let mut clearing = shared.clearing.lock().unwrap().clone();
-    let mut next = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst), &shared.sdk.snapshots());
+    let mut next = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst), &shared.visible_chats());
     clearing.extend(shared.clearing.lock().unwrap().iter().cloned());
     if !clearing.is_empty() {
         if let Some(old) = shared.model.lock().unwrap().as_ref() {
@@ -697,7 +722,7 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
                 Some(m) => m,
                 None => {
                     let states = shared.states.lock().unwrap().clone();
-                    let m = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst), &shared.sdk.snapshots());
+                    let m = model::build(&shared.caches, &states, shared.last_seq.load(Ordering::SeqCst), &shared.visible_chats());
                     *shared.model.lock().unwrap() = Some(m.clone());
                     m
                 }
@@ -788,7 +813,17 @@ fn handle(shared: &Arc<Shared>, conn: &Arc<Conn>, call: Call) -> Result<Value, S
             if via_sdk {
                 let id = out["stdout"].as_str().unwrap_or("").split_whitespace().next().unwrap_or("").to_string();
                 if !id.is_empty() {
-                    sdk_start(shared, &id)?;
+                    let (lock, wake) = &shared.wake;
+                    lock.lock().unwrap().starting.insert(id.clone());
+                    let result = sdk_start(shared, &id);
+                    {
+                        let mut state = lock.lock().unwrap();
+                        state.starting.remove(&id);
+                        state.pending = true;
+                        state.urgent = true;
+                    }
+                    wake.notify_all();
+                    result?;
                 }
             }
             Ok(out)
@@ -1357,4 +1392,23 @@ fn start_detached() -> anyhow::Result<()> {
     }
     cmd.spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn only_initialized_new_chats_are_published_even_when_the_second_finishes_first() {
+        let mut wake = ModelWake::default();
+        let chats: HashMap<_, _> = ["old", "first", "second"].into_iter()
+            .map(|id| (id.to_owned(), sdk::Snapshot { alive: true, ..Default::default() })).collect();
+        wake.starting.extend(["first".to_owned(), "second".to_owned()]);
+        assert_eq!(wake.visible(chats.clone()).len(), 1);
+        wake.starting.remove("second");
+        let visible = wake.visible(chats.clone());
+        assert!(visible.contains_key("old") && visible.contains_key("second") && !visible.contains_key("first"));
+        wake.starting.remove("first");
+        assert_eq!(wake.visible(chats.clone()), chats);
+    }
 }

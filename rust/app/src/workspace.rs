@@ -21,6 +21,49 @@ use std::time::Duration;
 
 actions!(agent_box, [Quit, OpenSettings, Palette]);
 
+fn turn_needs_queue(c: &Chat, selecting: bool) -> bool {
+    let steer = !selecting && c.transport == "sdk" && c.capabilities["steering"] == true && c.waiting_on.is_none();
+    c.state == "waiting" || (c.state == "working" && !steer)
+}
+
+fn restore_failed_send(error: &str, interjection: bool, queue_enabled: bool) -> bool {
+    // Older hosts or a stale snapshot can still allow an attempted steer.
+    // Only this exact refusal guarantees that the switch blocked delivery.
+    if error == agent_box_protocol::MODEL_CHANGE_BUSY {
+        return !queue_enabled;
+    }
+    interjection || error.contains("DELIVERY_UNCERTAIN")
+}
+
+#[cfg(test)]
+mod model_send_tests {
+    use super::{restore_failed_send, turn_needs_queue, Chat};
+    use serde_json::json;
+
+    #[test]
+    fn switching_blocks_steering_but_allows_the_next_turn() {
+        let mut chat = Chat { state: "working".into(), transport: "sdk".into(), capabilities: json!({"steering":true}), ..Default::default() };
+        assert!(!turn_needs_queue(&chat, false));
+        assert!(turn_needs_queue(&chat, true));
+        chat.capabilities["steering"] = json!(false);
+        assert!(turn_needs_queue(&chat, false));
+        chat.state = "waiting".into();
+        assert!(turn_needs_queue(&chat, false));
+        chat.state = "idle".into();
+        assert!(!turn_needs_queue(&chat, false));
+    }
+
+    #[test]
+    fn only_a_confirmed_pre_send_refusal_can_requeue_a_steer() {
+        let busy = agent_box_protocol::MODEL_CHANGE_BUSY;
+        assert!(!restore_failed_send(busy, true, true));
+        assert!(restore_failed_send(busy, true, false));
+        assert!(restore_failed_send("connection closed", true, true));
+        assert!(restore_failed_send(&format!("DELIVERY_UNCERTAIN {busy}"), true, true));
+        assert!(restore_failed_send("DELIVERY_UNCERTAIN", false, true));
+    }
+}
+
 /** A settings `menu_bar` (or `dock.menu`) item, by its id (its `id`, else its place). */
 #[derive(Action, Clone, PartialEq, serde::Deserialize)]
 #[action(namespace = agent_box, no_json)]
@@ -477,7 +520,7 @@ pub struct Workspace {
     pub(crate) browser_waits: HashMap<u64, Value>,
     script_timers: HashMap<u64, Task<()>>,
     pub(crate) ctx_rev: u64,
-    ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<str>)>,
+    ctx_cache: Option<(u64, std::time::Instant, std::rc::Rc<crate::script::Snapshot>)>,
     /** Counts the script context texts built (see `script_context_gen`). */
     ctx_text_gen: u64,
     /** The regions drawing each chat's transcript, so a streamed reply redraws just those. */
@@ -1145,40 +1188,14 @@ impl Workspace {
         }
     }
 
-    /** The context as JSON for scripts, reused until something changes it (`ctx_rev`) or 250ms pass. */
-    fn script_context(&mut self) -> std::rc::Rc<str> {
+    /** A shared lazy snapshot for scripts, reused until something changes it (`ctx_rev`) or 250ms pass. */
+    fn script_context(&mut self) -> std::rc::Rc<crate::script::Snapshot> {
         if let Some((rev, at, text)) = &self.ctx_cache {
             if *rev == self.ctx_rev && (at.elapsed().as_millis() as f64) < self.settings.num("scripts_options.context_cache_ms", 250.) {
                 return text.clone();
             }
         }
-        let mut ctx = crate::ui::expr::to_json(&self.context());
-        // Where every node is drawn is big and changes every frame; scripts get it from ab.inspect.
-        if let Some(Value::Object(app)) = ctx.get_mut("app") {
-            app.remove("layout");
-        }
-        // Chats are listed once, at `.chats`: a worktree's `chats` (under `.worktrees`, `.projects[].items`
-        // and `.selected`) hold their ids, so every script doesn't parse each chat four times over.
-        let ids = |v: &mut Value| {
-            if let Some(Value::Array(chats)) = v.get_mut("chats") {
-                *chats = chats.iter().map(|c| c.get("id").cloned().unwrap_or(Value::Null)).collect();
-            }
-        };
-        for w in ctx.get_mut("worktrees").and_then(Value::as_array_mut).into_iter().flatten() {
-            ids(w);
-        }
-        for p in ctx.get_mut("projects").and_then(Value::as_array_mut).into_iter().flatten() {
-            for w in p.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
-                ids(w);
-            }
-        }
-        if let Some(sel) = ctx.get_mut("selected") {
-            ids(sel);
-            if let Some(w) = sel.get_mut("worktree") {
-                ids(w);
-            }
-        }
-        let text: std::rc::Rc<str> = std::rc::Rc::from(ctx.to_string());
+        let text = std::rc::Rc::new(crate::script::Snapshot::new(self.context()));
         self.ctx_text_gen += 1;
         self.ctx_cache = Some((self.ctx_rev, std::time::Instant::now(), text.clone()));
         text
@@ -1219,6 +1236,9 @@ impl Workspace {
                         self.script_data.insert(n.to_string(), m["value"].clone());
                         self.ctx_rev += 1;
                         self.bridge_sdk_script_data();
+                        if n == "model_selection" && !self.queued.is_empty() {
+                            self.flush_queue(window, cx);
+                        }
                     }
                 }
             }
@@ -1227,7 +1247,13 @@ impl Workspace {
                 let repeat = m["repeat"].as_bool().unwrap_or(false);
                 let task = cx.spawn_in(window, async move |this, cx| loop {
                     cx.background_executor().timer(Duration::from_millis(ms)).await;
-                    let alive = this.update_in(cx, |ws, window, cx| ws.script_deliver(json!({"type": "timer", "id": id, "repeat": repeat}), window, cx));
+                    let alive = this.update_in(cx, |ws, window, cx| {
+                        ws.script_deliver(json!({"type": "timer", "id": id, "repeat": repeat}), window, cx);
+                        if !repeat {
+                            ws.script_timers.remove(&id);
+                            if let Some(scripts) = &mut ws.scripts { scripts.forget_timer(id); }
+                        }
+                    });
                     if alive.is_err() || !repeat {
                         break;
                     }
@@ -1236,6 +1262,7 @@ impl Workspace {
             }
             "cancel" => {
                 self.script_timers.remove(&id);
+                if let Some(scripts) = &mut self.scripts { scripts.forget_timer(id); }
             }
             "shell" => {
                 let env: Vec<(String, String)> = m["env"].as_object().map(|e| e.iter().map(|(k, v)| (k.clone(), crate::ui::render::value_text(v))).collect()).unwrap_or_default();
@@ -3976,12 +4003,18 @@ impl Workspace {
         })
     }
 
+    // The picker publishes immediately and saves asynchronously. Don't race
+    // the save if the old turn ends while the selection is still in flight.
+    fn selecting_model(&self, id: &str) -> bool {
+        self.script_data.get("model_selection").is_some_and(|picks| picks[id].is_object())
+    }
+
     /** Sends the next queued message to each chat that's idle again. */
     pub(crate) fn flush_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ready: Vec<String> = self
             .queued
             .iter()
-            .filter(|(_, q)| !q.is_empty())
+            .filter(|(id, q)| !q.is_empty() && !self.selecting_model(id))
             .filter(|(id, _)| self.chat(id).is_some_and(|c| c.alive && c.state == "idle"))
             .filter(|(id, _)| self.queue_sent.get(*id).map_or(true, |t| t.elapsed().as_secs_f64() > self.settings.num("chat.queue_resend_secs", 8.)))
             .map(|(id, _)| id.clone())
@@ -4144,7 +4177,10 @@ impl Workspace {
                         t.unecho(&text);
                     }
                     ws.just_sent.remove(&id);
-                    if interjection || e.to_string().contains("DELIVERY_UNCERTAIN") {
+                    let error = e.to_string();
+                    let queue_enabled = ws.settings.chat.get("queue").and_then(Value::as_bool) != Some(false);
+                    let restore = restore_failed_send(&error, interjection, queue_enabled);
+                    if restore {
                         // Never auto-retry uncertain delivery or overwrite a newer draft.
                         ws.ensure_composer(&id, window, cx);
                         if let Some(c) = ws.composers.get(&id).cloned() {
@@ -4155,12 +4191,17 @@ impl Workspace {
                             });
                         }
                     } else {
-                        ws.queued.entry(id.clone()).or_default().insert(0, text.clone());
+                        ws.queued.entry(id.clone()).or_default().insert(0, text);
                     }
                     ws.ctx_rev += 1;
                     ws.notify_transcript(&id, cx);
-                    let msg = ws.tr("send_failed", "Couldn't send: {why}", &[("why", &e.to_string())]);
-                    ws.toast(msg, window, cx);
+                    if !restore && error == agent_box_protocol::MODEL_CHANGE_BUSY {
+                        // The idle event may already have arrived while awaiting the refusal.
+                        ws.flush_queue(window, cx);
+                    } else {
+                        let msg = ws.tr("send_failed", "Couldn't send: {why}", &[("why", &error)]);
+                        ws.toast(msg, window, cx);
+                    }
                 })
                 .ok();
             }
@@ -4603,10 +4644,8 @@ impl Workspace {
         }
         // Only an active SDK turn that advertises steering may bypass the queue.
         // Preserve the order of earlier drafts and never answer a permission prompt by sending text.
-        let busy = self.queued.get(id).is_some_and(|q| !q.is_empty()) || self.chat(id).is_some_and(|c| {
-            let steer = c.transport == "sdk" && c.capabilities["steering"] == true && c.waiting_on.is_none();
-            c.state == "waiting" || (c.state == "working" && !steer)
-        });
+        let busy = self.queued.get(id).is_some_and(|q| !q.is_empty())
+            || self.chat(id).is_some_and(|c| turn_needs_queue(c, self.selecting_model(id)));
         let queue = self.settings.chat.get("queue").and_then(Value::as_bool) != Some(false);
         if id == crate::designer::CHAT_ID {
             self.designer_send(text, cx);
@@ -5223,6 +5262,32 @@ impl Workspace {
             }
         }
         let state = self.sync_list(&chat_id, working);
+        if let Some(margin) = self.lists.get_mut(&chat_id).and_then(|l| l.end_margin.take()) {
+            if !state.is_following_tail() {
+                match state.distance_to_end() {
+                    Some(gap) if gap <= margin => { self.jump_to_latest(&chat_id); }
+                    None => {
+                        // A streaming or newly visible row may first be measured during this frame.
+                        // Recheck once after layout, without waking the workspace on long scrolls.
+                        let (list, id, view) = (state.clone(), chat_id.clone(), cx.entity().downgrade());
+                        let requested = list.logical_scroll_top();
+                        window.on_next_frame(move |_, cx| {
+                            // An intervening upward scroll wins over the deferred key press.
+                            let now = list.logical_scroll_top();
+                            let moved_up = (now.item_ix, now.offset_in_item) < (requested.item_ix, requested.offset_in_item);
+                            if !list.is_following_tail() && list.distance_to_end().is_some_and(|gap| gap <= margin && (!moved_up || gap <= px(1.))) {
+                                let _ = view.update(cx, |ws, cx| {
+                                    if ws.jump_to_latest(&id) {
+                                        ws.notify_transcript(&id, cx);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Drawn again after being out of the window (its tab was switched away from): the list measures its rows
         // anew then and can land somewhere else (a transcript read part-way up jumped to near its top), so the
         // place you were reading is put back over the next frames, once the rows have their heights again.
@@ -5304,7 +5369,7 @@ impl Workspace {
             })
             // A wheel the transcript can take scrolls it alone: the `scroll` handlers around it (a tile page's)
             // see it as taken and let it be, instead of running an action and redrawing the window per event.
-            .child(crate::ui::trace_view::wheel_claim_layer(state.clone()))
+            .child(crate::ui::trace_view::wheel_claim_layer(state.clone(), self.lists.get(&chat_id).map(|l| l.lost.clone()).unwrap_or_default()))
             .when(drop_attaches, |d| d.on_drop(move |paths: &ExternalPaths, window, cx| {
                 let files = paths.paths().iter().cloned().map(Attachment::Path).collect();
                 let chat = drop_chat.clone();
@@ -5366,6 +5431,9 @@ impl Workspace {
         l.sigs = blocks.iter().map(|b| block_sig(&t.items, b)).collect();
         l.blocks = std::rc::Rc::new(blocks);
         (l.rev, l.items) = (t.revision, t.items.len());
+        l.ids = t.items.iter().map(item_id).collect();
+        // Item numbers moved: a remembered place no longer names the same message.
+        l.forget_lost();
     }
 
     /** `chat.follow`: "at_bottom" (stay at the newest message while you're there), "always", or "never". */
@@ -5373,74 +5441,12 @@ impl Workspace {
         self.settings.chat.get("follow").and_then(Value::as_str).unwrap_or("at_bottom").to_string()
     }
 
-    /** Brings a chat's list up to date with its transcript: rows are re-grouped when it changes, and the last
-    two are measured again (they're the ones that grow). */
+    /** Brings a chat's list up to date with its transcript (see `TranscriptList::sync`). */
     fn sync_list(&mut self, chat_id: &str, working: bool) -> ListState {
         let follow = self.follow_mode();
-        let (rev, len) = self.transcripts.get(chat_id).map(|t| (t.revision, t.items.len())).unwrap_or((0, 0));
-        let l = self.lists.entry(chat_id.to_string()).or_insert_with(|| {
-            let state = ListState::new(0, ListAlignment::Top, px(800.));
-            if follow != "never" {
-                state.set_follow_mode(FollowMode::Tail);
-            }
-            TranscriptList { state, blocks: Default::default(), sigs: vec![], rev: u64::MAX, working: false, items: 0, unseen: false }
-        });
-        if l.rev != rev || l.working != working || l.items != len {
-            let Some(t) = self.transcripts.get(chat_id) else { return l.state.clone() };
-            let blocks = crate::ui::trace_view::blocks_of(&t.items, working);
-            let sigs: Vec<u64> = blocks.iter().map(|b| block_sig(&t.items, b)).collect();
-            let (old, new) = (l.blocks.len(), blocks.len());
-            // Where you're reading, by the transcript item at the top of the view, so it stays put when the
-            // rows around it are rebuilt (the list would otherwise snap to the start of the changed range).
-            let reading = (!l.state.is_following_tail() && old > 0).then(|| l.state.logical_scroll_top());
-            let anchor = reading.and_then(|t| l.blocks.get(t.item_ix).and_then(first_item).map(|i| (i, t.offset_in_item)));
-            let restore;
-            if len >= l.items && l.rev != u64::MAX {
-                // Re-measure only the rows whose content changed (a late tool result can change an older row):
-                // the unchanged run at the start and at the end keep their measured heights.
-                let keep = l.sigs.iter().zip(&sigs).take_while(|(a, b)| a == b).count().min(old).min(new);
-                let tail = l.sigs[keep..].iter().rev().zip(sigs[keep..].iter().rev()).take_while(|(a, b)| a == b).count().min(old - keep).min(new - keep);
-                if l.blocks.as_ref() == &blocks {
-                    if keep < old - tail {
-                        l.state.remeasure_items(keep..old - tail);
-                    }
-                    restore = false;
-                } else {
-                    l.state.splice(keep..old - tail, new - keep - tail);
-                    restore = reading.is_some_and(|t| t.item_ix >= keep && t.item_ix < old - tail);
-                }
-            } else {
-                l.state.reset(new);
-                if follow != "never" && reading.is_none() {
-                    l.state.set_follow_mode(FollowMode::Tail);
-                }
-                restore = reading.is_some();
-            }
-            if let (true, Some((item, offset))) = (restore, anchor) {
-                use crate::ui::trace_view::Block;
-                let holds = |b: &Block| match b {
-                    Block::One(i) => *i == item,
-                    Block::Steps(v) | Block::Background(v) | Block::Turn(v, _) => v.contains(&item),
-                    Block::Pending(_) => false,
-                };
-                let found = blocks.iter().position(holds).or_else(|| blocks.iter().position(|b| first_item(b).is_some_and(|f| f >= item)));
-                if let Some(ix) = found {
-                    l.state.scroll_to(ListOffset { item_ix: ix, offset_in_item: offset });
-                }
-            }
-            let grew = l.rev != u64::MAX && len > l.items;
-            if grew && !l.state.is_following_tail() {
-                l.unseen = true;
-            }
-            if follow == "always" && grew {
-                l.state.set_follow_mode(FollowMode::Tail);
-            }
-            l.blocks = std::rc::Rc::new(blocks);
-            l.sigs = sigs;
-            (l.rev, l.working, l.items) = (rev, working, len);
-        }
-        if l.state.is_following_tail() {
-            l.unseen = false;
+        let l = self.lists.entry(chat_id.to_string()).or_insert_with(|| TranscriptList::new(&follow));
+        if let Some(t) = self.transcripts.get(chat_id) {
+            l.sync(&t.items, t.revision, working, &follow);
         }
         l.state.clone()
     }
@@ -5466,7 +5472,8 @@ impl Workspace {
     pub(crate) fn jump_to_latest(&mut self, chat_id: &str) -> bool {
         let never = self.follow_mode() == "never";
         if let Some(l) = self.lists.get_mut(chat_id) {
-            let at_latest = if never { l.state.is_scrolled_to_end() == Some(true) } else { l.state.is_following_tail() };
+            l.forget_lost();
+            let at_latest = if never { l.state.distance_to_end() == Some(px(0.)) } else { l.state.is_following_tail() };
             if !l.unseen && at_latest {
                 return false;
             }
@@ -5487,11 +5494,15 @@ impl Workspace {
         if self.settings.chat.get("jump").and_then(Value::as_bool) == Some(false) {
             return None;
         }
-        let unseen = self.lists.get(chat_id).is_some_and(|l| l.unseen);
-        let away = !state.is_following_tail() && state.is_scrolled_to_end() != Some(true) && state.item_count() > 0;
-        if !away && !unseen {
+        // The wheel also treats a one-point rounding remainder as the bottom. Suppress
+        // the badge here without enabling follow mode on a redraw or a resize.
+        if state.is_following_tail() || state.item_count() == 0 || state.distance_to_end().is_some_and(|gap| gap <= px(1.)) {
+            if let Some(l) = self.lists.get_mut(chat_id) {
+                l.unseen = false;
+            }
             return None;
         }
+        let unseen = self.lists.get(chat_id).is_some_and(|l| l.unseen);
         let labels = self.settings.chat.get("jump_labels").cloned().unwrap_or(Value::Null);
         let label = |k: &str, d: &str| labels.get(k).and_then(Value::as_str).unwrap_or(d).to_string();
         let text = if unseen { label("new", "New messages") } else { label("latest", "Jump to latest") };
@@ -5787,6 +5798,29 @@ impl Workspace {
         crate::behavior::answer_key(self.settings.get("daemon.agents").unwrap_or(&Value::Null), agent, n)
     }
 
+    pub(crate) fn focused_tile(&self, window: &Window, cx: &App) -> Option<String> {
+        if let Some((id, _)) = self.composers.iter().find(|(_, c)| c.read(cx).focus_handle(cx).is_focused(window)) {
+            Some(if id == crate::designer::CHAT_ID { "term:designer".to_string() } else { id.clone() })
+        } else {
+            // A tile's own shell is keyed "<worktree>#<tile id>".
+            self.terminals.iter().find(|(_, t)| t.read(cx).is_focused(window)).and_then(|(k, _)| k.rsplit_once('#').map(|(_, id)| format!("term:{id}")))
+        }
+    }
+
+    // Publish keyboard ownership before laying out the ring and before shortcuts
+    // can act on a previous frame. A worktree can still have an active chat
+    // while a different tile (e.g. a shell) owns the keyboard.
+    fn sync_tile_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let tile = self.focused_tile(window, cx);
+        if tile != self.focus_tile_now {
+            self.focus_tile_now = tile.clone();
+            self.ctx_rev += 1;
+            if let Some(id) = tile {
+                self.pending_events.push(("tile.focused".into(), [("id".into(), json!(id))].into_iter().collect()));
+            }
+        }
+    }
+
     /** Where typing goes now: "terminal", "composer", "input" (another text field), or "" (none). */
     pub(crate) fn focus_area(&self, window: &mut Window, cx: &mut Context<Self>) -> &'static str {
         use gpui_kit::component::WindowExt as _;
@@ -5815,7 +5849,12 @@ impl Workspace {
             .p(px(pad))
             .cursor_pointer()
             .on_click(cx.listener(|ws, _, window, cx| ws.run_action(&json!({"do": "image.close"}), window, cx)))
-            .child(img(src).size_full().object_fit(ObjectFit::Contain))
+            .child(match src {
+                // A rendered diagram has an intrinsic ratio before layout. Use the actual
+                // viewport as the constraint so a tall chart cannot grow the overlay.
+                ImageSource::Render(image) => crate::ui::diagram::picture(image).size_full().into_any_element(),
+                other => img(other).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+            })
             .into_any_element()
     }
 
@@ -5824,6 +5863,11 @@ impl Workspace {
     fn run_key_before_input(&mut self, pressed: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.settings.keys.iter().any(|k| k.get("before_input").and_then(Value::as_bool) == Some(true) && k.get("key").and_then(Value::as_str) == Some(pressed)) {
             return false;
+        }
+        let revision = self.ctx_rev;
+        self.sync_tile_focus(window, cx);
+        if self.ctx_rev != revision {
+            cx.notify();
         }
         let area = self.focus_area(window, cx);
         let candidates: Vec<Value> = self
@@ -5915,6 +5959,7 @@ impl Render for Workspace {
         self.thumbs.clear("");
         self.register_terminals(cx);
         let t = std::time::Instant::now();
+        self.sync_tile_focus(window, cx);
         self.note_selection(cx);
         self.flush(window, cx);
         self.track_nav();
@@ -5963,18 +6008,6 @@ impl Render for Workspace {
         let area = self.focus_area(window, cx);
         if area != self.focus_now {
             self.focus_now = area;
-            self.ctx_rev += 1;
-        }
-        // Which tile has the keyboard (Tab can carry it from one tile's message box to the next's): scripts
-        // keep the selection ring on it.
-        let tile = if let Some((id, _)) = self.composers.iter().find(|(_, c)| c.read(cx).focus_handle(cx).is_focused(window)) {
-            Some(if id == crate::designer::CHAT_ID { "term:designer".to_string() } else { id.clone() })
-        } else {
-            // A tile's own shell is keyed "<worktree>#<tile id>".
-            self.terminals.iter().find(|(_, t)| t.read(cx).is_focused(window)).and_then(|(k, _)| k.rsplit_once('#').map(|(_, id)| format!("term:{id}")))
-        };
-        if tile != self.focus_tile_now {
-            self.focus_tile_now = tile;
             self.ctx_rev += 1;
         }
         let mods = window.modifiers();
@@ -6053,14 +6086,15 @@ impl Render for Workspace {
             .map(|(name, _)| name)
             .collect();
         let mut overlays: Vec<AnyElement> = shown.into_iter().map(|name| div().absolute().inset_0().child(self.render_view(name, &ctx, window, cx)).into_any_element()).collect();
-        if let Some((_, src)) = self.image_view.clone() {
-            overlays.push(self.image_viewer(src, cx));
-        }
         if let Some(g) = crate::ui::drive::ghost_view(self, window) {
             overlays.push(div().absolute().inset_0().child(g).into_any_element());
         }
         // Deferred, so the spinners turning over the window stay under them.
-        let overlays: Vec<AnyElement> = overlays.into_iter().map(|o| deferred(crate::ui::anim::in_layer(0, o)).with_priority(0).into_any_element()).collect();
+        let mut overlays: Vec<AnyElement> = overlays.into_iter().map(|o| deferred(crate::ui::anim::in_layer(0, o)).with_priority(0).into_any_element()).collect();
+        // Full-size images can originate in a layer-1 file drawer. Paint and hit-test above it.
+        if let Some((_, src)) = self.image_view.clone() {
+            overlays.push(deferred(crate::ui::anim::in_layer(2, self.image_viewer(src, cx))).with_priority(2).into_any_element());
+        }
         self.perf.borrow_mut().spans.insert("tree", t.elapsed().as_secs_f32() * 1000.);
         let t = std::time::Instant::now();
         self.write_inspect(&ctx, window, cx);
@@ -6385,6 +6419,298 @@ pub(crate) struct TranscriptList {
     items: usize,
     /** New messages came in while scrolled up. */
     pub(crate) unseen: bool,
+    /** A downward keyboard scroll waiting for the transcript layout. */
+    pub(crate) end_margin: Option<Pixels>,
+    /** Where you were reading when its row went away: the transcript item and how far into its row. A reply
+    still being written is taken out for a moment before its saved copy (or the next reply) arrives, and a
+    reload empties the list. The view waits at the end of what is left and goes back when a row holding that
+    item returns. Anything that scrolls on your behalf clears it (`forget_lost`). */
+    pub(crate) lost: LostPlace,
+    /** What each item was at the last sync (`item_id`), to recognise the one you were reading afterwards. */
+    ids: Vec<Option<u64>>,
+}
+
+/** A place in a transcript: the item its row starts with (its number, and what it is: `item_id`) and how far
+into the row the top of the view was. */
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Place {
+    item: usize,
+    id: Option<u64>,
+    offset: Pixels,
+}
+
+pub(crate) type LostPlace = std::rc::Rc<std::cell::Cell<Option<Place>>>;
+
+/** What an item is, apart from where it sits: its kind and how its text starts (a tool call: its id). A reply
+has the same one while it is written and as its saved copy, so a place in it is found again when it is taken
+out and put back or the items around it are renumbered. None for text too short to tell from another's start. */
+fn item_id(item: &Item) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match item {
+        Item::Tool { id, .. } => (1u8, id).hash(&mut h),
+        Item::User { text } => (2u8, text.as_bytes().get(..24)?).hash(&mut h),
+        Item::Assistant { text } => (3u8, text.as_bytes().get(..24)?).hash(&mut h),
+        Item::Thinking { text } => (4u8, text.as_bytes().get(..24)?).hash(&mut h),
+        Item::Notice { text } => (5u8, text.as_bytes().get(..24)?).hash(&mut h),
+        Item::ModelSwitch { text } => (6u8, text.as_bytes().get(..24)?).hash(&mut h),
+        Item::Image { data, .. } => (7u8, data.len()).hash(&mut h),
+        Item::Wake => 8u8.hash(&mut h),
+    }
+    Some(h.finish())
+}
+
+impl TranscriptList {
+    fn new(follow: &str) -> Self {
+        let state = ListState::new(0, ListAlignment::Top, px(800.));
+        if follow != "never" {
+            state.set_follow_mode(FollowMode::Tail);
+        }
+        TranscriptList { state, blocks: Default::default(), sigs: vec![], rev: u64::MAX, working: false, items: 0, unseen: false, end_margin: None, lost: Default::default(), ids: vec![] }
+    }
+
+    /** You scrolled (wheel, keys, Jump to latest): a place lost earlier is not put back over that. */
+    pub(crate) fn forget_lost(&self) {
+        self.lost.set(None);
+    }
+
+    /** Brings the rows up to date with the transcript's `items`: they are re-grouped when it changes, and only
+    the rows whose content changed are measured again (the unchanged runs at the start and at the end keep
+    their heights). The place you are reading stays put, also when the transcript gets shorter. */
+    fn sync(&mut self, items: &[Item], rev: u64, working: bool, follow: &str) {
+        use crate::ui::trace_view::Block;
+        let len = items.len();
+        if self.state.is_following_tail() || self.state.is_scrollbar_dragging() {
+            self.lost.set(None);
+            if self.state.is_following_tail() {
+                self.unseen = false;
+            }
+        }
+        if self.rev == rev && self.working == working && self.items == len {
+            return;
+        }
+        let blocks = crate::ui::trace_view::blocks_of(items, working);
+        let sigs: Vec<u64> = blocks.iter().map(|b| block_sig(items, b)).collect();
+        let (old, new) = (self.blocks.len(), blocks.len());
+        let ids: Vec<Option<u64>> = items.iter().map(item_id).collect();
+        // Where you're reading, by the transcript item at the top of the view, so it stays put when the
+        // rows around it are rebuilt (the list would otherwise snap to the start of the changed range).
+        let reading = (!self.state.is_following_tail() && old > 0).then(|| self.state.logical_scroll_top());
+        let on_pending = reading.is_some_and(|t| matches!(self.blocks.get(t.item_ix), Some(Block::Pending(_))));
+        let anchor = reading.and_then(|t| {
+            let item = self.blocks.get(t.item_ix).and_then(first_item)?;
+            Some(Place { item, id: self.ids.get(item).copied().flatten(), offset: t.offset_in_item })
+        });
+        let restore;
+        // The rows that changed, as they are now.
+        let changed;
+        if self.rev != u64::MAX {
+            // A late tool result can change an older row, and a reply still being written is taken out
+            // and put back (the transcript gets shorter for a moment). Either way only the changed rows
+            // are replaced. Starting the whole list over for a shorter transcript lost every measured
+            // height (the scrollbar thumb jumped) and, when the row you were reading was the one taken
+            // out, left the view at the very start of the thread.
+            let keep = self.sigs.iter().zip(&sigs).take_while(|(a, b)| a == b).count().min(old).min(new);
+            let tail = self.sigs[keep..].iter().rev().zip(sigs[keep..].iter().rev()).take_while(|(a, b)| a == b).count().min(old - keep).min(new - keep);
+            changed = keep..new - tail;
+            let inside = reading.is_some_and(|t| t.item_ix >= keep && t.item_ix < old - tail);
+            if self.blocks.as_ref() == &blocks {
+                if keep < old - tail {
+                    self.state.remeasure_items(keep..old - tail);
+                }
+                // The same rows: your place holds, unless the item under it became another one.
+                restore = inside && anchor.is_some_and(|place| place.id.is_some() && ids.get(place.item).copied().flatten() != place.id);
+            } else {
+                self.state.splice(keep..old - tail, new - keep - tail);
+                restore = inside;
+            }
+        } else {
+            self.state.reset(new);
+            if follow != "never" && reading.is_none() {
+                self.state.set_follow_mode(FollowMode::Tail);
+            }
+            restore = reading.is_some();
+            changed = 0..new;
+        }
+        // The changed row now holding the item a place names: the same item (by `item_id`), the nearest
+        // by number when several are alike.
+        let row_of = |place: &Place| {
+            let items_of = |b: &Block| -> Vec<usize> {
+                match b {
+                    Block::One(i) => vec![*i],
+                    Block::Steps(v) | Block::Background(v) | Block::Turn(v, _) => v.clone(),
+                    Block::Pending(_) => vec![],
+                }
+            };
+            let id = place.id?;
+            changed.clone().flat_map(|ix| items_of(&blocks[ix]).into_iter().map(move |i| (ix, i)))
+                .filter(|(_, i)| ids.get(*i).copied().flatten() == Some(id))
+                .min_by_key(|(_, i)| i.abs_diff(place.item))
+                .map(|(ix, _)| ix)
+        };
+        // A place lost earlier comes first: its row is back.
+        let back = self.lost.get().filter(|_| !self.state.is_following_tail()).and_then(|place| row_of(&place).map(|ix| (ix, place.offset)));
+        if let Some((ix, offset)) = back {
+            self.state.scroll_to(ListOffset { item_ix: ix, offset_in_item: offset });
+            self.lost.set(None);
+        } else if let (true, Some(top)) = (restore, reading) {
+            let same = anchor.as_ref().and_then(|place| row_of(place));
+            // Not there now: the row that took its place (the first at or after its number), or the
+            // "Working" row when that is where you were.
+            let next = || anchor.and_then(|place| blocks.iter().position(|b| first_item(b).is_some_and(|f| f >= place.item)))
+                .or_else(|| on_pending.then(|| blocks.iter().rposition(|b| matches!(b, Block::Pending(_)))).flatten());
+            match same.or_else(next) {
+                Some(ix) => self.state.scroll_to(ListOffset { item_ix: ix, offset_in_item: top.offset_in_item }),
+                // Nothing comes after it: wait at the end of what is left (never at the start of the
+                // changed rows, which can be the start of the thread).
+                None => self.state.scroll_to(ListOffset { item_ix: new, offset_in_item: px(0.) }),
+            }
+            // Its own row is gone (a reply being written is taken out before its saved copy arrives):
+            // remember the place for when it returns.
+            if same.is_none() && self.lost.get().is_none() {
+                self.lost.set(anchor.filter(|place| place.id.is_some()));
+            }
+        }
+        let grew = self.rev != u64::MAX && len > self.items;
+        if grew && !self.state.is_following_tail() {
+            self.unseen = true;
+        }
+        if follow == "always" && grew {
+            self.state.set_follow_mode(FollowMode::Tail);
+            self.lost.set(None);
+        }
+        self.blocks = std::rc::Rc::new(blocks);
+        self.sigs = sigs;
+        self.ids = ids;
+        (self.rev, self.working, self.items) = (rev, working, len);
+        if self.state.is_following_tail() {
+            self.unseen = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod transcript_list_tests {
+    use super::TranscriptList;
+    use crate::transcript::Item;
+    use crate::ui::trace_view::Block;
+    use gpui_kit::{px, ListOffset};
+
+    fn ask(t: &str) -> Item {
+        Item::User { text: t.into() }
+    }
+
+    fn say(t: &str) -> Item {
+        Item::Assistant { text: t.into() }
+    }
+
+    const LIVE: &str = "The reply being written, long enough to tell from another one.";
+
+    fn row_of(l: &TranscriptList, item: usize) -> usize {
+        l.blocks.iter().position(|b| matches!(b, Block::One(i) if *i == item)).expect("the item has its own row")
+    }
+
+    fn top(l: &TranscriptList) -> (usize, f32) {
+        let t = l.state.logical_scroll_top();
+        (t.item_ix, f32::from(t.offset_in_item))
+    }
+
+    /** Three exchanges, the last reply still being written; reading 40 points into that reply. */
+    fn reading_the_live_reply() -> (TranscriptList, Vec<Item>) {
+        let items = vec![ask("one"), say("first"), ask("two"), say("second"), ask("three"), say(LIVE)];
+        let mut l = TranscriptList::new("at_bottom");
+        l.sync(&items, 1, true, "at_bottom");
+        assert!(l.state.is_following_tail());
+        let row = row_of(&l, 5);
+        l.state.scroll_to(ListOffset { item_ix: row, offset_in_item: px(40.) });
+        assert!(!l.state.is_following_tail());
+        (l, items)
+    }
+
+    #[test]
+    fn a_reply_taken_out_while_you_read_it_does_not_send_you_to_the_start_and_comes_back_under_you() {
+        let (mut l, mut items) = reading_the_live_reply();
+        // The live reply goes before its saved copy arrives: the transcript is shorter for a moment.
+        l.sync(&items[..5], 2, true, "at_bottom");
+        assert_eq!(top(&l), (l.state.item_count(), 0.), "waits at the end of what is left, not at the start of the thread");
+        assert!(!l.state.is_following_tail(), "and stays detached from the tail");
+        // The saved copy arrives, longer.
+        items[5] = say(&format!("{LIVE} And now it is finished."));
+        l.sync(&items, 3, true, "at_bottom");
+        assert_eq!(top(&l), (row_of(&l, 5), 40.), "back where you were reading");
+        assert_eq!(l.lost.get(), None);
+    }
+
+    #[test]
+    fn scrolling_after_the_reply_went_keeps_your_new_place_when_it_returns() {
+        let (mut l, items) = reading_the_live_reply();
+        l.sync(&items[..5], 2, true, "at_bottom");
+        // The wheel (or the keys) moved the view meanwhile.
+        l.forget_lost();
+        l.state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(12.) });
+        l.sync(&items, 3, true, "at_bottom");
+        assert_eq!(top(&l), (1, 12.));
+    }
+
+    #[test]
+    fn a_shorter_transcript_leaves_a_reader_further_up_alone() {
+        let (mut l, items) = reading_the_live_reply();
+        l.state.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(7.) });
+        l.sync(&items[..5], 2, true, "at_bottom");
+        assert_eq!(top(&l), (1, 7.));
+        assert_eq!(l.lost.get(), None);
+        l.sync(&items[..4], 3, false, "at_bottom");
+        assert_eq!(top(&l), (1, 7.));
+    }
+
+    #[test]
+    fn an_emptied_transcript_puts_you_back_once_it_reloads() {
+        let (mut l, items) = reading_the_live_reply();
+        let row = row_of(&l, 5);
+        l.sync(&[], 2, true, "at_bottom");
+        assert!(l.blocks.iter().all(|b| matches!(b, Block::Pending(_))), "no message rows are left");
+        l.sync(&items, 3, true, "at_bottom");
+        assert_eq!(top(&l), (row, 40.));
+        assert!(!l.state.is_following_tail());
+    }
+
+    #[test]
+    fn another_item_taking_its_number_does_not_pass_for_the_reply_you_were_reading() {
+        // A tool call takes the reply's number, then the saved reply comes back in front of it.
+        let (mut l, mut items) = reading_the_live_reply();
+        items[5] = Item::Tool { id: "t1".into(), name: "Bash".into(), summary: String::new(), input: serde_json::Value::Null, result: None, is_error: false };
+        l.sync(&items, 2, true, "at_bottom");
+        assert_ne!(top(&l).0, 0, "not the start of the thread");
+        assert!(l.lost.get().is_some(), "the place is remembered");
+        items.insert(5, say(LIVE));
+        l.sync(&items, 3, true, "at_bottom");
+        assert_eq!(top(&l), (row_of(&l, 5), 40.));
+
+        // The next reply starts at the same number before the first one's saved copy arrives.
+        let (mut l, mut items) = reading_the_live_reply();
+        items[5] = say("A different reply altogether, which starts in another way.");
+        l.sync(&items, 2, true, "at_bottom");
+        assert!(l.lost.get().is_some());
+        items.insert(5, say(LIVE));
+        l.sync(&items, 3, true, "at_bottom");
+        assert_eq!(top(&l), (row_of(&l, 5), 40.));
+        // The same reply growing keeps the place without any of that.
+        items[5] = say(&format!("{LIVE} More of it."));
+        l.sync(&items, 4, true, "at_bottom");
+        assert_eq!(top(&l), (row_of(&l, 5), 40.));
+        assert_eq!(l.lost.get(), None);
+    }
+
+    #[test]
+    fn following_the_tail_survives_a_shorter_transcript() {
+        let items = vec![ask("one"), say("first"), ask("two"), say(LIVE)];
+        let mut l = TranscriptList::new("at_bottom");
+        l.sync(&items, 1, true, "at_bottom");
+        l.sync(&items[..3], 2, true, "at_bottom");
+        l.sync(&items, 3, true, "at_bottom");
+        assert!(l.state.is_following_tail());
+        assert_eq!(l.lost.get(), None);
+    }
 }
 
 pub enum Attachment {

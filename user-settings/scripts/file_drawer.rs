@@ -6,9 +6,10 @@
 //
 //   state.file_drawer  {path, line} while open (null: closed)
 //   data.file          {path, name, dir, lang, total, first, last, line, code, gutter, error, loading}
-//                      code / gutter: Markdown fences (the drawer draws them with the chat's code look).
+//                      code holds the displayed lines. Markdown files only get fenced in Raw.
+//   data.file_view     {preview, raw_y, preview_y} per open file window, separate scroll handles for each view.
 //
-// Actions: file.open {path, line? | line2?}, file.close, file.shift {by}  (move the window by that many lines).
+// Actions: file.open {path, line? | line2?}, file.close, file.view {preview}, file.shift {by}  (move the window by that many lines).
 // Files on this Mac only: a path that isn't here (a Coder box's) says so.
 
 fn lang_of(path: &str) -> &'static str {
@@ -20,7 +21,7 @@ fn lang_of(path: &str) -> &'static str {
         "js" | "mjs" | "cjs" => "js",
         "jsx" => "jsx",
         "json" | "jsonc" | "webmanifest" => "json",
-        "md" | "mdx" => "markdown",
+        "md" | "mdx" | "markdown" => "markdown",
         "rs" => "rust",
         "py" => "python",
         "rb" => "ruby",
@@ -105,20 +106,28 @@ fn load(path: &str, line: Option<usize>, from: Option<usize>) {
     ab::data("file", json!({
         "path": path, "name": name, "dir": dir, "lang": lang_of(path), "total": total, "first": start + 1, "last": end,
         "line": line, "target_row": line.filter(|l| *l > start && *l <= end).map(|l| l - start - 1),
-        "code": format!("{f1}{}\n{shown}\n{f1}", lang_of(path)),
+        "code": if lang_of(path) == "markdown" { shown } else { format!("{f1}{}\n{shown}\n{f1}", lang_of(path)) },
+        "fence": f1,
         "gutter": format!("{f2}text\n{gutter}\n{f2}"),
         "bytes": text.len(), "width": width, "loading": false
     }));
 }
 
-fn scroll_to_line() {
-    let ctx = ab::context();
-    let f = &ctx["data"]["file"];
-    let Some(row) = f["target_row"].as_u64() else { return };
-    let lh = ctx["settings"]["file_viewer"]["line_height"].as_f64().unwrap_or(19.0);
-    // The code block's top padding, then the row; put the line a third of the way down the drawer.
-    let top = 10.0 + row as f64 * lh;
-    ab::run(json!({ "do": "ui.scroll", "handle": "file-scroll", "to": (top - 160.0).max(0.0) }));
+// Let the new scroll node mount first. Ignore callbacks for a previous file or view.
+fn position(preview: bool, y: f64, line_link: bool) {
+    let seq = ab::context()["data"]["file_position_seq"].as_u64().unwrap_or(0) + 1;
+    ab::data("file_position_seq", seq);
+    let scroll = move || {
+        let ctx = ab::context();
+        if ctx["data"]["file_position_seq"] != seq || ctx["state"]["file_drawer"].is_null()
+            || ctx["data"]["file_view"]["preview"] != preview || ctx["data"]["file"]["code"].is_null() { return; }
+        let handle = if preview { "file-preview-scroll" } else { "file-scroll" };
+        ab::run(json!({"do":"ui.scroll", "handle":handle, "to":y.max(0.)}));
+    };
+    // The drawer narrows from Raw to Preview. Restore only after wrapped text
+    // has its final height, or the scroll handle clamps the offset too early.
+    ab::after(if preview && y > 0. { 240 } else { 80 }, scroll);
+    if line_link { ab::after(350, scroll); }
 }
 
 fn init() {
@@ -131,12 +140,29 @@ fn init() {
         let line = num("line").or_else(|| num("line2")).filter(|l| *l > 0);
         ab::set("file_drawer", json!({ "path": path, "line": line }));
         load(&path, line, None);
-        // The drawer draws on the next frame: scroll once its code block has a height.
-        ab::after(80, scroll_to_line);
-        ab::after(350, scroll_to_line);
+        let preview = lang_of(&path) == "markdown" && line.is_none();
+        ab::data("file_view", json!({"preview":preview}));
+        let ctx = ab::context();
+        let row = ctx["data"]["file"]["target_row"].as_u64();
+        let lh = ctx["settings"]["file_viewer"]["line_height"].as_f64().unwrap_or(19.);
+        // Allow for the code block padding, leaving some context above the linked line.
+        position(preview, row.map_or(0., |r| 10. + r as f64 * lh - 160.), row.is_some());
+    });
+    ab::action("file.view", |args, ctx| {
+        let Some(preview) = args["preview"].as_bool() else { return };
+        let view = &ctx["data"]["file_view"];
+        if ctx["state"]["file_drawer"].is_null() || ctx["data"]["file"]["lang"] != "markdown" || view["preview"] == preview { return; }
+        let mut next = view.clone();
+        next["preview"] = json!(preview);
+        next[if preview { "raw_y" } else { "preview_y" }] = args["offset"].clone();
+        let y = next[if preview { "preview_y" } else { "raw_y" }].as_f64().unwrap_or(0.);
+        ab::data("file_view", next);
+        position(preview, y, false);
     });
     ab::action("file.close", |_, _| {
         ab::set("file_drawer", Value::Null);
+        ab::data("file", Value::Null);
+        ab::data("file_view", Value::Null);
     });
     ab::action("file.shift", |args, _| {
         let ctx = ab::context();
@@ -145,6 +171,8 @@ fn init() {
         let by = args["by"].as_i64().unwrap_or(0);
         let from = (first - 1 + by).max(0) as usize;
         load(path, f["line"].as_u64().map(|l| l as usize), Some(from));
-        ab::run(json!({ "do": "ui.scroll", "handle": "file-scroll", "to": 0 }));
+        let preview = ctx["data"]["file_view"]["preview"] == true;
+        ab::data("file_view", json!({"preview":preview}));
+        position(preview, 0., false);
     });
 }

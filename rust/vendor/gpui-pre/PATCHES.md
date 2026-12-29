@@ -18,4 +18,7 @@ Copied from crates.io (without its examples, docs and tests) and wired in by `[p
   scroll the wheel's way stops the event there, so the scroll container around it doesn't scroll at the
   same time (upstream scrolls every container under the pointer at once). At its edge the wheel passes on.
 
+- `src/elements/list.rs`: `ListState::distance_to_end` measures from the viewport to the last row so
+  unmeasured history above a transcript cannot prevent keyboard scrolling from resuming tail follow.
+
 To move to a newer gpui-pre: copy it here and redo these, or drop the patch once upstream has an equivalent.

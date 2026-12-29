@@ -182,7 +182,9 @@ fn init() {
     });
     // A popover closed by a click drops its keyboard highlight, so the next open starts fresh.
     ab::every(500, || {
-        let c = ctx();
+        let c = ab::call_sync("context.fields", json!([
+            "state.agent_model_menu", "state.model_menu_hi"
+        ])).unwrap_or_else(|_| ctx());
         if c["state"]["agent_model_menu"].is_null() && !c["state"]["model_menu_hi"].is_null() {
             ab::set("model_menu_hi", Value::Null);
         }

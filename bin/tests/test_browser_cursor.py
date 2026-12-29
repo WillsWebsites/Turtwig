@@ -27,6 +27,30 @@ class BrowserCursor(unittest.TestCase):
         self.connection = Mock()
         self.tools.page = Mock(return_value=({'cursor_color': '#e9db8e'}, self.connection))
 
+    def test_only_owned_parked_pages_wake_before_automation(self):
+        app = Mock()
+        tools = browser.Browser('A', app, '.', '.')
+        page = dict(target='T', shown=False, idle_hidden=True)
+        tools.state = Mock(return_value=dict(
+            state=dict(browser_tabs=[dict(id='tab', chat='A'), dict(id='other', chat='B')]),
+            browser=dict(debug_port=123, tabs={'tab': page, 'other': page})))
+        with unittest.mock.patch.object(browser, 'DevTools') as connect:
+            with self.assertRaises(ValueError):
+                tools.page('other')
+            app.assert_not_called()
+            connect.assert_not_called()
+            for idle in (True, False):
+                page['idle_hidden'] = idle
+                tools.page('tab')
+                app.assert_called_once_with({'do': 'browser.wake', 'tab': 'tab'})
+                app.reset_mock()
+            page['shown'] = True
+            tools.page('tab')
+            page.pop('idle_hidden')
+            page['shown'] = False
+            tools.page('tab')
+            app.assert_not_called()
+
     def test_capture_failure_restores_cursor(self):
         self.connection.call.side_effect = [{'result': {'value': True}}, RuntimeError('capture'), {}]
         with self.assertRaisesRegex(RuntimeError, 'capture'):

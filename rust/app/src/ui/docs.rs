@@ -63,7 +63,7 @@ full at the end of this file. Change anything by overriding it in your settings 
 | `events` | Actions to run when things happen. Each is `{"if": jq, "do": action}` or a list of them (a list in your file adds to the default's handlers; give one an `id` to replace the handler with that id). See Events. |
 | `events_options` | `transitions`: which chat state changes are which events, `[{from: state \| [states] \| "*", to, event}]` (default: anything to waiting is `chat.waiting`, working to idle `chat.finished`, working/waiting/idle to stopped `chat.stopped`). |
 | `dock` | `badge`: a template for the Dock icon's badge (empty or 0 hides it; re-evaluated whenever the context changes); `menu`: items for the Dock icon's right-click menu, like `menu_bar` items. |
-| `hosts` | Where things run, by host (`box`, `mac`, or any name): `label`, `icon`, `color`, and `connection` `{ssh_host, daemon, ssh_options?, retry_seconds?, watch_ms?, enabled?}` (no ssh_host: run the daemon here). Without its own `connection`, `app.default_host` uses `connection` and `app.local_host` uses `local`. Read as `.hosts`; every chat has `.host` and every worktree `.host`. |
+| `hosts` | Where things run, by host (`box`, `mac`, or any name): `label`, `icon`, `color`, and `connection` `{ssh_host, daemon, ssh_options?, retry_seconds?, enabled?}` (no ssh_host: run the daemon here). Without its own `connection`, `app.default_host` uses `connection` and `app.local_host` uses `local`. Read as `.hosts`; every chat has `.host` and every worktree `.host`. |
 | `app` | `local_host` ("mac": the machine the app runs on), `default_host` ("box": where things go when nothing says), `source_dir` (Turtwig's checkout, ~/dev/turtwig), `bin_dir` (its scripts; default `bin` there), `path` (PATH for everything the app runs), `auto_update`, `update_check_secs`, `update_off_check_secs`, `min_update_check_secs`, `update_command` / `restart_command` (null: the built-in ones). |
 | `window` | `title`, `width`, `height`, `traffic_lights`, `appearance` (dark, light, system: follows macOS live), `native_titlebar`, `remember_frame` (reopen where it was), `activate_on_start`, `on_close` (close: the window closes and the app keeps running; hide; quit; keep: the window stays). Title and appearance re-apply on save. |
 | `menu_bar` | `app_menu`: the Turtwig menu's items (default Settings, Command Palette, `{"splice": "app"}` for `app`'s items, Quit); `app`: items added to it; `menus`: menus of their own `{name, items}`. Items: `{label, do, if, checked, disabled, shortcut, items (a submenu), id}` or `{separator: true}`; label/if/checked are jq against the context and the menus rebuild when they change. |
@@ -75,7 +75,7 @@ full at the end of this file. Change anything by overriding it in your settings 
 | `motion` | How things move: `move` (glide to new positions), `enter` (how new nodes come in), `style` (colors and sizes ease), `enabled`. See Motion. |
 | `chat` | Look of the built-in transcript, composer, and waiting card: style objects per part. `permission_options`: an SDK chat's permission card (allow, always allow, deny). `table_scroll`: a wide markdown table scrolls sideways like a code block (`shift`, `speed`, `scrollbar`; false: as `markdown.table` says). |
 | `terminal` | Terminal font, size, padding, colors. |
-| `connection` | The default host's connection: `ssh_host`, `daemon` path, `retry_seconds`, `ssh_options`, `watch_ms`, `env_push_seconds`, `env_push_command` (null: `bin_dir`'s env-push). `local` is this Mac's daemon (`enabled`, `daemon`). |
+| `connection` | The default host's connection: `ssh_host`, `daemon` path, `retry_seconds`, `ssh_options`, `env_push_seconds`, `env_push_command` (null: `bin_dir`'s env-push). `local` is this Mac's daemon (`enabled`, `daemon`). |
 | `input` | `press_dedupe_ms` (50): how long one press counts as the same press for every node under it. |
 | `scripts_options` | `context_cache_ms`, `min_timer_ms`, `keep_data` (true: `.data` survives a script reload). |
 | `setup` | The setup guide a fresh install opens with (components `Setup`, state `setup_step`): `command` (null: `bin/setup` in `app.source_dir`), `welcome`, `tools` (the CLIs it checks for), `tour` (its stops: `{id, title, text}`). "Set up Turtwig…" in the palette reopens it. |
@@ -274,6 +274,8 @@ Examples:
 | `model` | a host sent its new state | `.host` |
 | `host.connected` / `host.disconnected` | a daemon connection came up / dropped | `.host`, `.why` |
 | `hook` | an agent hook fired on any host | `.hook {host, seq, at, event, session_id}` |
+| `tile.focused` | a composer or terminal acquired keyboard focus | `.id` (chat or term:ID) |
+| `chat.closed` | `chat.close` dismissed a chat locally, without waiting for its process to stop | `.id` (chat id) |
 | `chat.added` / `chat.removed` | a chat appeared on / left a host | `.chat`, `.host` |
 | `chat.state` | any chat state change | `.chat`, `.from` |
 | `chat.waiting` / `chat.finished` / `chat.stopped` | by `events_options.transitions` | `.chat` (`.chat.asks`: its last reply ends in a question), `.from` |

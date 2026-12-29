@@ -489,6 +489,27 @@ impl ListState {
         Some(scroll_top >= scroll_max)
     }
 
+    /// Distance below the viewport. Unmeasured history above the viewport
+    /// cancels out. A gap in the remaining rows still makes the answer unknown.
+    pub fn distance_to_end(&self) -> Option<Pixels> {
+        let state = self.0.borrow();
+        let height = state.last_layout_bounds?.size.height;
+        if height <= px(0.) {
+            return None;
+        }
+        let top = state.logical_scroll_top();
+        let mut cursor = state.items.cursor::<Count>(());
+        cursor.seek(&Count(top.item_ix), Bias::Right);
+        let remaining: ListItemSummary =
+            cursor.summary(&Count(state.items.summary().count), Bias::Right);
+        if remaining.unrendered_count != 0 {
+            return None;
+        }
+        let padding = state.last_padding.unwrap_or_default();
+        let below = remaining.height + padding.top + padding.bottom - top.offset_in_item - height;
+        Some(below.max(px(0.)))
+    }
+
     /// Inform the list state that the items in `old_range` have been replaced
     /// by `count` new items that must be recalculated.
     pub fn splice(&self, old_range: Range<usize>, count: usize) {
@@ -1703,6 +1724,52 @@ impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Count {
 impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Height {
     fn cmp(&self, other: &ListItemSummary, _: ()) -> std::cmp::Ordering {
         self.0.partial_cmp(&other.height).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod end_distance_tests {
+    use super::*;
+
+    fn list_with_history(history: usize, rows: usize) -> ListState {
+        let list = ListState::new(history, ListAlignment::Top, px(0.));
+        let mut state = list.0.borrow_mut();
+        state.last_layout_bounds =
+            Some(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))));
+        state.items.extend(
+            (0..rows).map(|_| ListItem::Measured {
+                size: size(px(100.), px(20.)),
+                focus_handle: None,
+            }),
+            (),
+        );
+        drop(state);
+        list.scroll_to(ListOffset {
+            item_ix: history,
+            offset_in_item: px(0.),
+        });
+        list
+    }
+
+    #[test]
+    fn unmeasured_history_does_not_hide_the_bottom() {
+        let list = list_with_history(200, 9);
+        assert_eq!(list.is_scrolled_to_end(), None);
+        assert_eq!(list.distance_to_end(), Some(px(80.)));
+        list.scroll_by(px(56.));
+        assert_eq!(list.distance_to_end(), Some(px(24.)));
+        list.scroll_by(px(48.));
+        assert_eq!(list.distance_to_end(), Some(px(0.)));
+    }
+
+    #[test]
+    fn short_lists_fit_but_unmeasured_new_messages_are_unknown() {
+        let list = list_with_history(0, 3);
+        assert_eq!(list.distance_to_end(), Some(px(0.)));
+        list.remeasure_items(2..3);
+        assert_eq!(list.distance_to_end(), None);
+        list.splice(3..3, 1);
+        assert_eq!(list.distance_to_end(), None);
     }
 }
 

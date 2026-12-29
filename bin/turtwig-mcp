@@ -8,6 +8,7 @@ import re
 import runpy
 import subprocess
 import time
+import uuid
 import sys
 from pathlib import Path
 
@@ -19,7 +20,7 @@ def tool(name, description, properties=None, required=()):
     return {'name': name, 'description': description,
             'inputSchema': {'type': 'object', 'properties': properties or {},
                             'required': list(required), 'additionalProperties': False},
-            'annotations': {'readOnlyHint': name not in ('turtwig_settings_set', 'turtwig_ui', 'turtwig_build', 'turtwig_browser_open',
+            'annotations': {'readOnlyHint': name not in ('turtwig_settings_set', 'turtwig_ui', 'turtwig_build', 'turtwig_job', 'turtwig_browser_open',
                                                          'turtwig_browser_navigate', 'turtwig_browser_close', 'turtwig_browser_eval',
                                                          'turtwig_browser_click', 'turtwig_browser_type')}}
 
@@ -35,6 +36,16 @@ TOOLS = [
     tool('turtwig_problems', 'Read current live settings/script errors and host warnings.'),
     tool('turtwig_find_actions', 'Find existing Turtwig actions and their argument documentation.', {'query': STRING}, ['query']),
     tool('turtwig_delivery', 'Inspect a persisted delivery receipt for THIS conversation before deciding whether to resend.', {'delivery_id': STRING}, ['delivery_id']),
+    tool('turtwig_job', 'Schedule recurring work for THIS conversation and get its results delivered back here: the way to watch, poll or '
+         'check something on a timer and then tell the user in this chat. Prefer it to cron, launchd, sleep loops or notification banners, '
+         'which cannot write in this chat. operation add: give label and every_seconds (60 or more), and command (a shell command '
+         'Turtwig runs on the Mac each time, in cwd; print NOTHING when there is nothing new, and print what is new otherwise: new output '
+         'is sent to you as a message, and you then tell the user) and/or prompt (with a command: extra instructions sent along with its '
+         'output; alone: sent to you every time, which costs a turn each run). It runs for hours (default 24; 0 = until stopped) while '
+         'Turtwig is open, and the tile shows a clock while it is set. operation list: your jobs. operation cancel: stop one (id) or all.',
+         {'operation': {'type': 'string', 'enum': ['add', 'list', 'cancel']}, 'id': STRING, 'label': STRING,
+          'every_seconds': {'type': 'integer', 'minimum': 60}, 'command': STRING, 'prompt': STRING, 'cwd': STRING,
+          'hours': {'type': 'number', 'minimum': 0}}, ['operation']),
 ]
 TAB = {'tab': {'type': 'string', 'description': 'A tab id from turtwig_browser_tabs or turtwig_browser_open'}}
 BROWSER_TOOLS = [
@@ -163,7 +174,13 @@ class Server:
                     action, description = match.groups()
                     if query in (action + ' ' + description).casefold():
                         found.append({'action': action, 'arguments': description})
+            # Scheduling is a tool of its own, not an action an agent can run.
+            if any(word in query for word in ('schedul', 'remind', 'cron', 'job', 'timer', 'recurr', 'watch', 'poll', 'every', 'later', 'notify')):
+                found.insert(0, {'action': 'turtwig_job (a tool, not an action)',
+                                 'arguments': 'Schedule recurring work for this conversation; its results are delivered here as a message to you. See the tool description.'})
             return found[:20]
+        if name == 'turtwig_job':
+            return self.job(arguments)
         if name == 'turtwig_inspect':
             section = arguments['section']
             if section not in ['window', 'layout', 'inputs', 'clickable', 'transcripts']:
@@ -200,6 +217,55 @@ class Server:
                 raise RuntimeError(result.stderr.strip() or result.stdout.strip())
             return json.loads(result.stdout)
         raise ValueError('Unknown tool')
+
+    def job(self, a):
+        """Scheduled jobs of this conversation (the app's scripts/jobs.rs keeps and runs them)."""
+        def mine():
+            jobs = self.app({'do': 'inspect.refresh'}, read='.state.jobs // {}').get('value') or {}
+            keep = ('id', 'label', 'every', 'until', 'command', 'prompt', 'cwd', 'created', 'next', 'last_run', 'last_news', 'runs', 'news', 'failures', 'last_error')
+            return [{k: j.get(k) for k in keep if j.get(k) is not None} for j in jobs.values() if j.get('chat') == self.chat_id]
+        operation = a['operation']
+        try:
+            return self.job_operation(operation, a, mine)
+        except RuntimeError as error:
+            if 'unknown action' in str(error).casefold():
+                raise RuntimeError('This Turtwig has no scheduled jobs (its settings lack scripts/jobs.rs). '
+                                   'Tell the user you cannot report back on a timer here.') from error
+            raise
+
+    def job_operation(self, operation, a, mine):
+        if operation == 'list':
+            return {'jobs': mine()}
+        if operation == 'cancel':
+            wanted = a.get('id')
+            if wanted and wanted not in [j['id'] for j in mine()]:
+                raise ValueError('No such job in this conversation')
+            self.app({'do': 'job.cancel', 'id': wanted} if wanted else {'do': 'job.cancel', 'chat': self.chat_id})
+            return {'cancelled': wanted or 'all', 'jobs': mine()}
+        if operation != 'add':
+            raise ValueError('Unknown operation')
+        label, command, prompt = (str(a.get(k) or '').strip() for k in ('label', 'command', 'prompt'))
+        every = int(a.get('every_seconds') or 0)
+        if not label or not (command or prompt):
+            raise ValueError('A job needs a label and a command or a prompt')
+        if every < 60:
+            raise ValueError('every_seconds must be 60 or more')
+        hours = float(a.get('hours', 24))
+        job_id = 'job-' + uuid.uuid4().hex[:10]
+        action = {'do': 'job.add', 'id': job_id, 'chat': self.chat_id, 'label': label[:80], 'every': every}
+        action.update({'until': 'never'} if hours <= 0 else {'lasts': hours * 3600})
+        for key, value in (('command', command), ('prompt', prompt), ('cwd', str(a.get('cwd') or '').strip())):
+            if value:
+                action[key] = value
+        self.app(action)
+        for _ in range(20):
+            found = next((j for j in mine() if j['id'] == job_id), None)
+            if found:
+                return {'job': found, 'note': 'Set. The tile shows a clock while it runs. Its first run is now (a command) or after one interval (a prompt). '
+                                              'Tell the user it only runs while Turtwig is open on this Mac.'}
+            time.sleep(0.25)
+        error = self.app({'do': 'inspect.refresh'}, read='.data.job_error').get('value') or {}
+        raise RuntimeError(error.get('error') if error.get('id') == job_id else 'Turtwig did not register the job; check turtwig_problems')
 
     def browser_tool(self, name, a):
         # Pick up browser-tool fixes without interrupting a running agent or its conversation.

@@ -46,7 +46,7 @@ impl Thumbs {
 }
 
 /** `bytes` decoded and scaled down to fit `max` pixels, as BGRA (what GPUI draws). */
-fn decode(bytes: &[u8], max: (u32, u32)) -> Option<RenderImage> {
+pub(super) fn decode(bytes: &[u8], max: (u32, u32)) -> Option<RenderImage> {
     let img = image::load_from_memory(bytes).ok()?;
     let img = if img.width() > max.0 || img.height() > max.1 { img.thumbnail(max.0, max.1) } else { img };
     let mut rgba = img.into_rgba8();

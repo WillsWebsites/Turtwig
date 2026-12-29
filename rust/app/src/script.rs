@@ -40,10 +40,86 @@ struct Instance {
     listens: HashSet<String>,
 }
 
+/// Timer probes share the frame's immutable values. Serialize the full snapshot
+/// at most once, and only when a callback actually requests ab::context().
+pub struct Snapshot {
+    source: jaq_json::Val,
+    text: std::cell::OnceCell<String>,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self { Self::new(crate::ui::expr::to_val(&json!({}))) }
+}
+
+impl Snapshot {
+    pub fn new(source: jaq_json::Val) -> Self {
+        Self { source, text: Default::default() }
+    }
+
+    fn fields(&self, args: &Value) -> Result<Value, String> {
+        use crate::ui::expr::{first_field, to_json};
+        let names = args.as_array().ok_or("expected field paths")?;
+        let mut out = json!({});
+        for name in names {
+            let name = name.as_str().ok_or("expected a field path")?;
+            let mut path = name.split('.');
+            let root = path.next().unwrap_or_default();
+            // Only paths that have the same representation as the script snapshot.
+            if !matches!(root, "state" | "data" | "now" | "browser" | "app")
+                || (root == "app" && (name == "app" || name.starts_with("app.layout"))) {
+                return Err(format!("unsupported probe: {name}"));
+            }
+            let mut value = first_field(&self.source, root);
+            let mut dest = &mut out[root];
+            for key in path {
+                if !dest.is_null() && !dest.is_object() { return Err("overlapping probe paths".into()); }
+                value = first_field(&value, key);
+                dest = &mut dest[key];
+            }
+            *dest = to_json(&value);
+        }
+        Ok(out)
+    }
+
+    fn full(&self) -> &str {
+        self.text.get_or_init(|| self.serialize())
+    }
+
+    fn serialize(&self) -> String {
+        let mut ctx = crate::ui::expr::to_json(&self.source);
+        // Where every node is drawn is big and changes every frame; scripts get it from ab.inspect.
+        if let Some(Value::Object(app)) = ctx.get_mut("app") {
+            app.remove("layout");
+        }
+        // Chats are listed once, at `.chats`: a worktree's `chats` (under `.worktrees`, `.projects[].items`
+        // and `.selected`) hold their ids, so every script doesn't parse each chat four times over.
+        let ids = |v: &mut Value| {
+            if let Some(Value::Array(chats)) = v.get_mut("chats") {
+                *chats = chats.iter().map(|c| c.get("id").cloned().unwrap_or(Value::Null)).collect();
+            }
+        };
+        for w in ctx.get_mut("worktrees").and_then(Value::as_array_mut).into_iter().flatten() {
+            ids(w);
+        }
+        for p in ctx.get_mut("projects").and_then(Value::as_array_mut).into_iter().flatten() {
+            for w in p.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
+                ids(w);
+            }
+        }
+        if let Some(sel) = ctx.get_mut("selected") {
+            ids(sel);
+            if let Some(w) = sel.get_mut("worktree") {
+                ids(w);
+            }
+        }
+        ctx.to_string()
+    }
+}
+
 #[derive(Default)]
 struct Host {
     outbox: Vec<Value>,
-    context: Rc<str>,
+    context: Rc<Snapshot>,
     /** Which context text this is; a script keeps its parse while it stays the same. */
     context_gen: u64,
     /** A sync call's answer, until the script `take`s it. */
@@ -151,7 +227,7 @@ impl Scripts {
             let hash = hash_of(&[&source, &sdk, &deps]);
             match std::fs::read(s.cached(&name, &hash)) {
                 Ok(wasm) => {
-                    s.start(&name, &wasm, Rc::from("{}"), 0);
+                    s.start(&name, &wasm, Rc::default(), 0);
                 }
                 Err(_) => {
                     s.building.push(name.clone());
@@ -173,7 +249,7 @@ impl Scripts {
     }
 
     /** A build finished: start the script (its `init` runs; what it sends comes back), or note why not. */
-    pub fn built(&mut self, name: &str, result: Result<Vec<u8>, String>, context: Rc<str>, context_gen: u64) -> Vec<Value> {
+    pub fn built(&mut self, name: &str, result: Result<Vec<u8>, String>, context: Rc<Snapshot>, context_gen: u64) -> Vec<Value> {
         self.building.retain(|n| n != name);
         match result {
             Ok(wasm) => self.start(name, &wasm, context, context_gen),
@@ -184,7 +260,7 @@ impl Scripts {
         }
     }
 
-    fn start(&mut self, name: &str, wasm: &[u8], context: Rc<str>, context_gen: u64) -> Vec<Value> {
+    fn start(&mut self, name: &str, wasm: &[u8], context: Rc<Snapshot>, context_gen: u64) -> Vec<Value> {
         match self.instantiate(name, wasm, context, context_gen) {
             Ok(mut inst) => {
                 let index = self.instances.len();
@@ -199,7 +275,7 @@ impl Scripts {
         }
     }
 
-    fn instantiate(&self, name: &str, wasm: &[u8], context: Rc<str>, context_gen: u64) -> Result<Instance, String> {
+    fn instantiate(&self, name: &str, wasm: &[u8], context: Rc<Snapshot>, context_gen: u64) -> Result<Instance, String> {
         use wasmtime::{Caller, Extern, Linker, Module, Store};
         let engine = engine();
         let module = Module::new(engine, wasm).map_err(|e| e.to_string())?;
@@ -229,7 +305,11 @@ impl Scripts {
                 let name = text(&mut caller, np, nl);
                 let args: Value = serde_json::from_str(&text(&mut caller, ap, al)).unwrap_or(Value::Null);
                 let answer = match name.as_str() {
-                    "context" => caller.data().context.to_string(),
+                    "context" => caller.data().context.full().to_owned(),
+                    "context.fields" => match caller.data().context.fields(&args) {
+                        Ok(value) => json!({"value": value}).to_string(),
+                        Err(error) => json!({"error": error}).to_string(),
+                    },
                     "context_gen" => caller.data().context_gen.to_string(),
                     "read" => std::fs::read_to_string(expand(args["path"].as_str().unwrap_or(""))).map(|t| Value::String(t).to_string()).unwrap_or_else(|_| "null".into()),
                     other => match pure_call(other, &args) {
@@ -314,6 +394,14 @@ impl Scripts {
         back
     }
 
+    pub fn forget_timer(&mut self, id: u64) {
+        if let Some((index, local)) = self.owners.remove(&id) {
+            if let Some(inst) = self.instances.get_mut(index) {
+                inst.ids.remove(&local);
+            }
+        }
+    }
+
     fn global(&mut self, index: usize, local: u64) -> u64 {
         if let Some(g) = self.instances.get(index).and_then(|i| i.ids.get(&local)) {
             return *g;
@@ -334,7 +422,7 @@ impl Scripts {
         !self.instances.is_empty()
     }
 
-    pub fn deliver(&mut self, message: Value, context: Rc<str>, context_gen: u64) -> Vec<Value> {
+    pub fn deliver(&mut self, message: Value, context: Rc<Snapshot>, context_gen: u64) -> Vec<Value> {
         let targets: Vec<(usize, Value)> = match message["type"].as_str().unwrap_or("") {
             "action" => message["name"].as_str().and_then(|n| self.action_owner.get(n)).map(|i| vec![(*i, message.clone())]).unwrap_or_default(),
             "event" => {
@@ -357,14 +445,14 @@ impl Scripts {
     }
 
     /** Delivers to the script named `name` only (its `start` after a late build). */
-    pub fn deliver_named(&mut self, name: &str, message: Value, context: Rc<str>, context_gen: u64) -> Vec<Value> {
+    pub fn deliver_named(&mut self, name: &str, message: Value, context: Rc<Snapshot>, context_gen: u64) -> Vec<Value> {
         match self.instances.iter().position(|i| i.name == name) {
             Some(i) => self.deliver_to(i, &message, context, context_gen),
             None => vec![],
         }
     }
 
-    fn deliver_to(&mut self, index: usize, message: &Value, context: Rc<str>, context_gen: u64) -> Vec<Value> {
+    fn deliver_to(&mut self, index: usize, message: &Value, context: Rc<Snapshot>, context_gen: u64) -> Vec<Value> {
         let ticks = self.ticks();
         let Some(inst) = self.instances.get_mut(index) else { return vec![] };
         let bytes = message.to_string().into_bytes();
@@ -376,6 +464,8 @@ impl Scripts {
             inst.memory.write(&mut inst.store, ptr as usize, &bytes)?;
             inst.deliver.call(&mut inst.store, (ptr, bytes.len() as u32))
         })();
+        // Don't pin an old frame in every idle script between callbacks.
+        inst.store.data_mut().context = Rc::default();
         let out = std::mem::take(&mut inst.store.data_mut().outbox);
         let name = inst.name.clone();
         if let Err(e) = result {
@@ -665,6 +755,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Like the script smoke test below, this exercises the shipped script through its Wasm interface.
+    #[test]
+    #[ignore = "requires cargo and the wasm32 target"]
+    fn explicit_close_releases_only_its_tile_before_the_next_timer() {
+        let dir = std::env::temp_dir().join(format!("abx-close-{}", std::process::id()));
+        let options = Options {
+            build_dir: dir.clone(),
+            sdk_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../script-sdk"),
+            dependencies: Map::new(),
+            time_limit_ms: 500,
+            path: std::env::var("PATH").unwrap_or_default(),
+        };
+        let mut inline = Map::new();
+        inline.insert("tiles.rs".into(), json!(include_str!("../../../user-settings/scripts/tiles.rs")));
+        let mut scripts = Scripts::load(&inline, options, 1).unwrap();
+        let (b, o) = scripts.take_builds().pop().unwrap();
+        let wasm = build(&b, &o).unwrap();
+        scripts.built("tiles.rs", Ok(wasm), Rc::default(), 1);
+        let mut ctx = json!({
+            "app": {"connected":false, "window":{"width":1200}},
+            "chats": [{"id":"b","open":false,"alive":true},{"id":"c","open":true}],
+            "state": {"tab_cur":"work","tile_slots":{"a":0,"b":1,"c":2},"tab_sel":{"work":"c"}},
+            "data": {"tile_transient_chats":{"a":{"id":"a"},"b":{"id":"b"}}}
+        });
+        let event = json!({"type":"event","name":"chat.closed","payload":{"id":"b"}});
+        let out = scripts.deliver(event.clone(), Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 2);
+        // The missing chat a must survive a reconnect. Only b is closed, even though it is still alive.
+        assert!(out.iter().any(|m| m["name"] == "tile_transient_chats" && m["value"] == json!({"a":{"id":"a"}})), "{out:?}");
+        assert!(out.iter().any(|m| m["action"]["key"] == "tile_slots" && m["action"]["value"] == json!({"a":0,"c":1})));
+        assert!(!out.iter().any(|m| m["action"]["key"] == "tab_sel"));
+        // Reopening before delivery supersedes this close.
+        ctx["chats"][0]["open"] = json!(true);
+        assert!(scripts.deliver(event, Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 3).is_empty());
+
+        // Cmd-W follows the selected tile even when the workspace points at a different chat.
+        let key = json!({"type":"action","name":"tiles.close_selected"});
+        ctx["selected"] = json!({"chat":{"id":"b"}});
+        let out = scripts.deliver(key.clone(), Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 4);
+        assert_eq!(out[0]["action"], json!({"do":"chat.close","chat":"c"}));
+        ctx["chats"][1]["state"] = json!("working");
+        let out = scripts.deliver(key.clone(), Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 5);
+        assert_eq!(out[0]["action"]["do"], "confirm");
+        assert_eq!(out[0]["action"]["then"]["chat"], "c");
+        ctx["state"]["tab_sel"]["work"] = json!("cell:1");
+        assert!(scripts.deliver(key, Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 6).is_empty());
+
+        // The worktree remembers a chat even while a different terminal is outlined.
+        ctx["state"]["term_tiles"] = json!([{"id":"shell","cwd":"/tmp"},{"id":"notes","kind":"notes"}]);
+        ctx["state"]["tile_slots"]["term:shell"] = json!(3);
+        ctx["state"]["tile_slots"]["term:notes"] = json!(4);
+        ctx["app"]["focus_tile"] = json!("term:shell");
+        ctx["state"]["tab_sel"]["work"] = json!("c");
+        let key = json!({"type":"action","name":"tiles.close_selected"});
+        assert!(scripts.deliver(key.clone(), Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 7).is_empty());
+        let focused = |id: &str| json!({"type":"event","name":"tile.focused","payload":{"id":id}});
+        assert!(scripts.deliver(focused("c"), Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 7).is_empty());
+        let out = scripts.deliver(focused("term:shell"), Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 7);
+        assert_eq!(out[0]["action"]["value"]["work"], "term:shell");
+        ctx["state"]["tab_sel"]["work"] = json!("term:shell");
+        let out = scripts.deliver(key.clone(), Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 8);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["action"], json!({"do":"tiles.close_terminal","id":"shell"}));
+        ctx["state"]["tab_sel"]["work"] = json!("term:notes");
+        ctx["app"]["focus_tile"] = Value::Null;
+        assert!(scripts.deliver(key, Rc::new(Snapshot::new(crate::ui::expr::to_val(&ctx))), 9).is_empty());
+        assert!(scripts.errors.is_empty(), "{:?}", scripts.errors);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /** Compiles and runs a real script (needs cargo and the wasm32 target): `cargo test -- --ignored`. */
     #[test]
     #[ignore]
@@ -693,24 +852,44 @@ fn init() {
         let mut s = Scripts::load(&inline, options.clone(), 1).unwrap();
         let (b, o) = s.take_builds().pop().expect("a build");
         let wasm = build(&b, &o).expect("it compiles");
-        let out = s.built("hello.rs", Ok(wasm), Rc::from("{}"), 1);
+        let out = s.built("hello.rs", Ok(wasm), Rc::default(), 1);
         assert!(out.is_empty(), "{out:?}");
         assert!(s.has_action("greet"), "actions {:?}, errors {:?}", s.actions, s.errors);
-        let out = s.deliver(json!({"type": "action", "name": "greet", "args": {"who": "tj"}}), Rc::from(r#"{"host":"mac"}"#), 2);
+        let out = s.deliver(json!({"type": "action", "name": "greet", "args": {"who": "tj"}}), Rc::new(Snapshot::new(crate::ui::expr::to_val(&json!({"host":"mac"})))), 2);
         assert_eq!(out[0]["action"], json!({"do": "state.set", "key": "greeting", "value": "hi tj from mac"}));
         let id = out[1]["id"].as_u64().unwrap();
-        let out = s.deliver(json!({"type": "reply", "id": id, "result": {"stdout": "hi\n"}}), Rc::from("{}"), 3);
+        let out = s.deliver(json!({"type": "reply", "id": id, "result": {"stdout": "hi\n"}}), Rc::default(), 3);
         assert_eq!(out[0], json!({"type": "data", "name": "echo", "value": "hi\n"}));
-        let out = s.deliver(json!({"type": "event", "name": "start"}), Rc::from("{}"), 3);
+        let out = s.deliver(json!({"type": "event", "name": "start"}), Rc::default(), 3);
         assert_eq!(out[0]["text"], "started");
         // Only the events a script listens for reach it (`ab::on` tells the app which).
         assert!(s.instances[0].listens.contains("start"));
-        assert!(s.deliver(json!({"type": "event", "name": "model"}), Rc::from("{}"), 3).is_empty());
-        s.deliver(json!({"type": "action", "name": "spin"}), Rc::from("{}"), 3);
+        assert!(s.deliver(json!({"type": "event", "name": "model"}), Rc::default(), 3).is_empty());
+        s.deliver(json!({"type": "action", "name": "spin"}), Rc::default(), 3);
         assert!(s.errors.last().is_some_and(|e| e.contains("ran longer than 200 ms")), "{:?}", s.errors);
         let again = Scripts::load(&inline, options, 2).unwrap();
         assert!(again.building.is_empty(), "the second load uses the cached build");
         assert!(again.has_action("greet"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    #[test]
+    fn timer_fields_skip_full_serialization_and_preserve_script_shape() {
+        let snap = Snapshot::new(crate::ui::expr::to_val(&json!({
+            "app":{"layout":{"x":1},"window":{"width":1728}},
+            "state":{"tab_cur":"work","unrelated":"long"},
+            "worktrees":[{"chats":[{"id":"a","name":"test"}]}]
+        })));
+        assert_eq!(snap.fields(&json!(["app.window.width","state.tab_cur","data.missing"])).unwrap(),
+            json!({"app":{"window":{"width":1728}},"state":{"tab_cur":"work"},"data":{"missing":null}}));
+        assert!(snap.fields(&json!(["app.layout"])).is_err());
+        assert!(snap.text.get().is_none());
+        let full: Value = serde_json::from_str(snap.full()).unwrap();
+        assert_eq!(full["worktrees"][0]["chats"],json!(["a"]));
+        assert!(full["app"].get("layout").is_none());
+        assert_eq!(full["state"]["unrelated"],"long");
     }
 }

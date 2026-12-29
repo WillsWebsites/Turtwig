@@ -10,6 +10,7 @@ mod diff;
 mod jsonc_edit;
 mod live_markdown;
 mod logo;
+mod mermaid;
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 mod macos;
@@ -203,6 +204,10 @@ impl gpui_kit::AssetSource for Assets {
 fn main() {
     // `--iconset DIR` writes the bundle icon's PNGs from the settings' logo (bundle.sh turns them into AppIcon.icns).
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--render-mermaid") {
+        let ok = mermaid::run(args.get(2).is_some_and(|arg| arg == "dark"));
+        std::process::exit(if ok.is_some() { 0 } else { 1 });
+    }
     #[cfg(debug_assertions)]
     if args.get(1).map(String::as_str) == Some("--check-browser-focus") {
         if let Err(error) = webview::check_focus_handoff() {

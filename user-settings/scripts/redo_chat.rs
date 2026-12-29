@@ -526,7 +526,7 @@ fn fast_tick() {
     for id in dirty {
         rebuild(&id, false);
     }
-    let t = now();
+    let t = if REFETCH_AT.with(|r| r.borrow().is_empty()) { 0.0 } else { now() };
     let due: Vec<String> = REFETCH_AT.with(|r| {
         let mut r = r.borrow_mut();
         let due: Vec<String> = r.iter().filter(|(_, w)| **w <= t).map(|(k, _)| k.clone()).collect();
@@ -543,6 +543,16 @@ fn fast_tick() {
         *c.borrow()
     });
     if n % 4 == 0 {
+        // Preserve the teardown pass after the last tile closes.
+        let busy = STREAMS.with(|s| !s.borrow().is_empty()) || MODEL.with(|m| !m.borrow().is_empty());
+        if !busy {
+            if let Ok(probe) = ab::call_sync("context.fields", json!(["state.term_tiles", "data.redo_chat"])) {
+                if !probe["state"]["term_tiles"].as_array().into_iter().flatten().any(|t| t["kind"] == "redo")
+                    && !probe["data"]["redo_chat"].as_object().is_some_and(|o| !o.is_empty()) {
+                    return;
+                }
+            }
+        }
         tick();
     }
 }

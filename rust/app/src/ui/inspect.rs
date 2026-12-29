@@ -222,7 +222,7 @@ impl Workspace {
                 "diff": crate::ui::diff_view::inspect(self),
                 "terminals": crate::terminal::inspect(self, cx),
             },
-            "transcripts": self.lists.iter().map(|(chat, l)| (chat.clone(), json!({"following": l.state.is_following_tail(), "at_end": l.state.is_scrolled_to_end(), "rows": l.state.item_count(), "top": l.state.logical_scroll_top().item_ix, "top_offset": f32::from(l.state.logical_scroll_top().offset_in_item), "kinds": l.kinds(),
+            "transcripts": self.lists.iter().map(|(chat, l)| (chat.clone(), json!({"following": l.state.is_following_tail(), "at_end": l.state.distance_to_end().map(|gap| gap == px(0.)), "bottom_gap": l.state.distance_to_end().map(f32::from), "unseen": l.unseen, "rows": l.state.item_count(), "top": l.state.logical_scroll_top().item_ix, "top_offset": f32::from(l.state.logical_scroll_top().offset_in_item), "lost": l.lost.get().is_some(), "kinds": l.kinds(),
                 "items": self.transcripts.get(chat).map(|t| t.items.len()), "lines": self.transcripts.get(chat).map(|t| t.lines), "start": self.transcripts.get(chat).map(|t| t.start)}))).collect::<serde_json::Map<_, _>>(),
             "drop": self.drop_hint.as_ref().map(|h| json!({"key": h.key, "zone": h.zone, "kind": h.kind})),
             "context": ctx,

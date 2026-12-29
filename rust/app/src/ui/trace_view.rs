@@ -183,6 +183,25 @@ fn steps_of(items: &[Item], range: std::ops::Range<usize>) -> Vec<Block> {
     blocks
 }
 
+// Count the visible work, including thoughts. Never render hidden output to build a summary.
+fn step_summary(items: &[Item], steps: &[usize]) -> (String, bool) {
+    let mut errors = 0;
+    let mut commands = 0;
+    for &i in steps {
+        if let Item::Tool { name, is_error, .. } = &items[i] {
+            errors += usize::from(*is_error);
+            commands += usize::from(name == "Bash");
+        }
+    }
+    let failed = if errors == 0 { String::new() } else { label_n("steps_failed", ", {n} failed", errors, &[]) };
+    let (key, template) = if commands == steps.len() {
+        ("commands", "{n} command{s}{failed}")
+    } else {
+        ("steps", "{n} step{s}{failed}")
+    };
+    (label_n(key, template, steps.len(), &[("failed", &failed)]), errors > 0)
+}
+
 /** "4m 17s", "1h 4m", "12s". */
 fn clock(secs: f64) -> String {
     let s = secs.max(0.) as u64;
@@ -327,14 +346,24 @@ impl Workspace {
                 let key = format!("{chat_id}:run:{}", steps[0]);
                 let folded = steps.len() > fold_after;
                 let fold_icon = LineLook::of(&cs).icon("fold", "list-checks");
-                if folded && !active {
+                if folded && (!active || (fold_running && fold_after == 1)) {
                     let open = self.expanded_tools.contains(&key);
-                    let tools = steps.iter().filter(|i| matches!(items[**i], Item::Tool { .. })).count();
-                    let errors = steps.iter().filter(|i| matches!(items[**i], Item::Tool { is_error: true, .. })).count();
-                    let failed = if errors > 0 { label_n("steps_failed", ", {n} failed", errors, &[]) } else { String::new() };
-                    let title = label_n("steps", "{n} step{s}{failed}", tools, &[("failed", &failed)]);
-                    let lines = if open { steps.iter().map(|&i| self.render_step(chat_id, i, &items[i], false, &st, &theme, window, cx)).collect() } else { vec![] };
-                    trace = trace.child(self.trace_line(&key, &fold_icon, &title, false, false, true, open, lines, &st, &theme, cx));
+                    let (mut title, errors) = step_summary(items, steps);
+                    let last = *steps.last()?;
+                    let mut icon = fold_icon;
+                    let mut running = false;
+                    if active {
+                        if let Item::Tool { name, input, summary, result: None, .. } = &items[last] {
+                            let (doing, _, _, live_icon) = describe(name, input, summary, self.stamp_digits("steps"), None);
+                            title = format!("{title} · {doing}");
+                            icon = live_icon;
+                            running = true;
+                        }
+                    }
+                    let lines = if open {
+                        steps.iter().map(|&i| self.render_step(chat_id, i, &items[i], active && i == last, &st, &theme, window, cx)).collect()
+                    } else { vec![] };
+                    trace = trace.child(self.trace_line(&key, &icon, &title, running, errors, true, open, lines, &st, &theme, cx));
                 } else {
                     let hidden = if active && folded && fold_running { steps.len() - fold_after } else { 0 };
                     if hidden > 0 {
@@ -544,10 +573,28 @@ impl Workspace {
     pub(crate) fn markdown_with(&self, key: &str, text: &str, md: Option<&Map<String, Value>>, selectable: bool, theme: &Map<String, Value>) -> TextView {
         let angles = md.and_then(|m| m.get("show_angle_brackets")).and_then(Value::as_bool) != Some(false);
         let text = if angles { show_angle_brackets(text) } else { text.to_string() };
-        let view = TextView::markdown(SharedString::from(key.to_string()), text).selectable(selectable).on_link_click(crate::workspace::on_markdown_link);
-        let view = match self.code_copy_button(theme) {
-            Some(button) => view.code_block_actions(move |block, _, _| button(block)),
-            None => view,
+        let text = SharedString::from(text);
+        let view = TextView::markdown(SharedString::from(key.to_string()), text.clone()).selectable(selectable).on_link_click(crate::workspace::on_markdown_link);
+        let copy = self.code_copy_button(theme);
+        static MERMAID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)(?:`{3,}|~{3,})[ \t]*mermaid\b").unwrap());
+        let view = if MERMAID.is_match(&text) {
+            let diagram = super::diagram::Diagram {
+                key: key.to_owned(), markdown: text, view: self.view_handle.clone(),
+                dark: self.markdown_dark(md),
+                muted: style::color(&Value::from("@text_muted"), theme).unwrap_or(gpui_kit::white()),
+                hover: style::color(&Value::from("@hover"), theme).unwrap_or(gpui_kit::black()),
+            };
+            view.with_base(move |v| v.code_block_with_body(move |block, body, window, cx| {
+                let actions = match &copy {
+                    Some(button) => button(block),
+                    None => div().children(block.lang()).into_any_element(),
+                };
+                diagram.present(block, body, actions, window, cx)
+            }))
+        } else if let Some(button) = copy {
+            view.code_block_actions(move |block, _, _| button(block))
+        } else {
+            view
         };
         let view = match self.table_scroll_overlay() {
             Some(overlay) => view.with_base(move |v| v.table_overlay(overlay)),
@@ -646,6 +693,14 @@ impl Workspace {
         })
     }
 
+    fn markdown_dark(&self, md: Option<&Map<String, Value>>) -> bool {
+        match md.and_then(|m| m.get("theme")).and_then(Value::as_str) {
+            Some("light") => false,
+            Some("auto") => self.settings.get("window.appearance").and_then(Value::as_str) != Some("light"),
+            _ => true,
+        }
+    }
+
     /** settings `chat.markdown`: paragraph_gap (rem), heading_sizes (h1..h6 points), style objects for
     code_block, table, table_head, table_cell, `theme` ("dark", "light", or "auto": `window.appearance`), and
     `highlight` ("dark", "light", or a Zed-format theme JSON file) for code colors. Unset: the built-in look. */
@@ -658,12 +713,7 @@ impl Workspace {
             r
         };
         use gpui_kit::component::highlighter::HighlightTheme;
-        let theme_name = md.get("theme").and_then(Value::as_str).unwrap_or("dark");
-        let dark = match theme_name {
-            "light" => false,
-            "auto" => self.settings.get("window.appearance").and_then(Value::as_str) != Some("light"),
-            _ => true,
-        };
+        let dark = self.markdown_dark(Some(md));
         let highlight = match md.get("highlight").and_then(Value::as_str) {
             Some("light") => HighlightTheme::default_light(),
             Some("dark") => HighlightTheme::default_dark(),
@@ -1075,16 +1125,19 @@ thread_local! {
 }
 
 /** A layer over a transcript's list: in the capture phase, before any handler around the transcript runs, a
-wheel over a list that scrolls at all is marked as taken, so the page behind doesn't scroll too. */
-pub fn wheel_claim_layer(list: ListState) -> impl IntoElement {
+wheel over a list that scrolls at all is marked as taken, so the page behind doesn't scroll too. The wheel
+also clears `lost` (`TranscriptList::lost`): you scrolled, so an earlier place is not put back over it. */
+pub fn wheel_claim_layer(list: ListState, lost: crate::workspace::LostPlace) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             let list = list.clone();
+            let lost = lost.clone();
             window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, _| {
                 if phase != DispatchPhase::Capture || !hitbox.is_hovered(window) {
                     return;
                 }
+                lost.set(None);
                 // Like CSS `overscroll-behavior: contain`: a transcript long enough to scroll keeps the wheel
                 // even at its top or bottom, so reaching the end doesn't carry on into scrolling the tile page.
                 // One that fits whole lets the page scroll under it.
@@ -1145,6 +1198,21 @@ mod tests {
         let items = vec![Item::User { text: "why".into() }, tool(true), say(&long), tool(true), say("Pushed it.")];
         let b = fold_turns(&items, steps_of(&items, 0..items.len()), false);
         assert!(matches!(b.as_slice(), [Block::One(0), Block::Turn(v, _), Block::One(2), Block::One(4)] if v == &vec![1, 3]));
+    }
+
+    #[test]
+    fn long_tool_runs_keep_the_latest_action_and_failures_in_one_group() {
+        let mut items: Vec<_> = (0..30).map(|_| tool(true)).collect();
+        if let Item::Tool { is_error, .. } = &mut items[5] { *is_error = true; }
+        items.push(tool(false));
+        let blocks = blocks_of(&items, true);
+        let [Block::Steps(ids)] = blocks.as_slice() else { panic!("expected a single live group") };
+        assert_eq!(ids.last(), Some(&30));
+        assert_eq!(super::step_summary(&items, ids), ("31 commands, 1 failed".into(), true));
+        items[0] = Item::Thinking { text: "plan".into() };
+        assert_eq!(super::step_summary(&items, ids).0, "31 steps, 1 failed");
+        items.push(Item::Assistant { text: "done".into() });
+        assert!(matches!(blocks_of(&items, false).as_slice(), [Block::Turn(v, _), Block::One(31)] if v.len() == 31));
     }
 
     #[test]

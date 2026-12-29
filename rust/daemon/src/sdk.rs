@@ -100,7 +100,13 @@ impl Sdk {
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
+        #[cfg(target_os = "macos")]
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("TURTWIG_STACK_GUARD", exe);
+        }
         let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
+        #[cfg(target_os = "macos")]
+        crate::dev_guard::watch(child.id());
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take();

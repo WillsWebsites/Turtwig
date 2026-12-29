@@ -17,9 +17,7 @@
     // How often skills, CLAUDE.md, memory and hooks are copied to the box (bin/env-push); 0 turns it off.
     "env_push_seconds": 60,
     // The copy's command (null: env-push in app.bin_dir; {bin} is that folder).
-    "env_push_command": null,
-    // How often a dropped connection's process is checked for, to end it (ms).
-    "watch_ms": 500
+    "env_push_command": null
   },
 
   // This Mac: its worktrees, sections, and chats (super.engineering's, in place), through a local
@@ -3017,6 +3015,7 @@
     "placeholder": "Message the agent…",
     "designer_placeholder": "Describe a change to the app…",
     // Trace-style transcript (after shadcn's Trace): user turns as bubbles, replies as text, steps as quiet lines.
+    // Set to 1 with fold_running to show just one expandable row including the live action.
     "fold_steps_after": 5,
     "step_detail_lines": 40,
     // How many of a chat's newest transcript entries to load when it opens (long chats run to 40,000+);

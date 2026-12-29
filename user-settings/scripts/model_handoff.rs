@@ -48,7 +48,7 @@ fn flush(id: String, gen: u64) {
     for key in ["agent", "model", "effort"] { if let Some(value) = want.get(key) { request[key] = value.clone(); } }
     let callback_id = id.clone();
     let key_seq = ctx["data"]["model_key_seq"][id.as_str()].as_u64().unwrap_or(0);
-    let draft = draft_of(&id);
+    // The same chat keeps its composer. Restoring a snapshot here can resurrect a sent draft.
     ab::daemon_on(Some(&host), "chat_control", json!({"chat_id": id, "request": request}), move |r, err| {
         INFLIGHT.with(|f| { f.borrow_mut().remove(&callback_id); });
         if let Some(next) = PENDING.with(|p| p.borrow().get(&callback_id).map(|(g, _)| *g)) {
@@ -65,7 +65,6 @@ fn flush(id: String, gen: u64) {
             let mut pick = r["selection"].clone();
             pick["levels"] = r["levels"].clone();
             selection(&callback_id, pick);
-            keep_draft(callback_id.clone(), draft);
             ab::after(250, move || settle(callback_id, gen, key_seq, 40));
         }
     });

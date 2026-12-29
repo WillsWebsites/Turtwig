@@ -275,7 +275,6 @@ fn seen(tab: &str, m: &BTreeMap<String, i64>) {
     ab::data("tile_seen", all);
 }
 
-// Every tab's saved cells: drop closed tiles and close their gaps.
 // Keep the last chat record while its reserved cell waits for the normal close debounce. Provider
 // handoffs can briefly omit a chat from the model; the tile must not become the New tile box then.
 fn preserve_transient_chats() {
@@ -299,15 +298,22 @@ fn preserve_transient_chats() {
     if ctx["data"]["tile_transient_chats"] != cache { ab::data("tile_transient_chats", cache); }
 }
 
-fn compact_closed() {
+// An explicit close is authoritative for just that id, even offline. Only
+// inferred disappearances need the reconnect, drag and two-second safeguards.
+fn compact_closed(explicit: Option<&str>) {
     let ctx = ab::context();
     let st = &ctx["state"];
-    if ctx["app"]["drag"]["kind"].as_str() == Some("tile") {
-        return;
-    }
-    // Not while the app is (re)connecting to its daemon: every chat reads as closed for a few seconds after a
-    // daemon restart, and dropping their cells then scrambled the layout.
-    if ctx["app"]["connected"].as_bool() != Some(true) {
+    if let Some(id) = explicit {
+        // A reopen in the same batch wins. A model handoff may have already
+        // given the cell to a replacement, so never infer its old position here.
+        if ctx["chats"].as_array().into_iter().flatten().any(|c| c["id"] == id && c["open"] == true) {
+            return;
+        }
+        let mut cache = obj(&ctx["data"]["tile_transient_chats"]);
+        if cache.as_object_mut().and_then(|m| m.remove(id)).is_some() {
+            ab::data("tile_transient_chats", cache);
+        }
+    } else if ctx["app"]["drag"]["kind"] == "tile" || ctx["app"]["connected"] != true {
         return;
     }
     let cols = grid_cols(main_w(&ctx));
@@ -321,33 +327,41 @@ fn compact_closed() {
     for tab in tab_ids {
         // The current tab's live cells are tile_slots.
         let mut slots = to_map(if tab == cur { &st["tile_slots"] } else { &ts[tab.as_str()] });
-        // Close actions (notes, Slack, redo chats) drop their tile from tile_slots themselves: compare with
-        // the cells last seen here (data.tile_seen) to know where it was.
-        if tab == cur {
-            for (id, cell) in to_map(&ctx["data"]["tile_seen"][tab.as_str()]) {
-                if !slots.contains_key(&id) && gone(&ctx, &id, &tab) {
-                    slots.insert(id, cell);
+        let removed = if let Some(id) = explicit {
+            if !slots.contains_key(id) {
+                continue;
+            }
+            vec![id.to_owned()]
+        } else {
+            // Close actions (notes, Slack, redo chats) drop their tile from tile_slots themselves: compare with
+            // the cells last seen here (data.tile_seen) to know where it was.
+            if tab == cur {
+                for (id, cell) in to_map(&ctx["data"]["tile_seen"][tab.as_str()]) {
+                    if !slots.contains_key(&id) && gone(&ctx, &id, &tab) {
+                        slots.insert(id, cell);
+                    }
                 }
             }
-        }
-        // A tile counts as closed only after it has been gone for 2 seconds running (a chat can blink out
-        // of the list while the daemon restarts or a chat is being replaced).
-        let now = ctx["now"].as_f64().unwrap_or(0.0);
-        let mut first_gone = obj(&ctx["data"]["tile_gone"][tab.as_str()]);
-        let gone_now: Vec<String> = slots.keys().filter(|id| gone(&ctx, id, &tab)).cloned().collect();
-        let before = first_gone.clone();
-        if let Some(o) = first_gone.as_object_mut() {
-            o.retain(|k, _| gone_now.contains(k));
-            for id in &gone_now {
-                o.entry(id.clone()).or_insert(json!(now));
+            // A tile counts as closed only after it has been gone for 2 seconds running (a chat can blink out
+            // of the list while the daemon restarts or a chat is being replaced).
+            let now = ctx["now"].as_f64().unwrap_or(0.0);
+            let mut first_gone = obj(&ctx["data"]["tile_gone"][tab.as_str()]);
+            let gone_now: Vec<String> = slots.keys().filter(|id| gone(&ctx, id, &tab)).cloned().collect();
+            let before = first_gone.clone();
+            if let Some(o) = first_gone.as_object_mut() {
+                o.retain(|k, _| gone_now.contains(k));
+                for id in &gone_now {
+                    o.entry(id.clone()).or_insert(json!(now));
+                }
             }
-        }
-        let removed: Vec<String> = gone_now.iter().filter(|id| now - first_gone[id.as_str()].as_f64().unwrap_or(now) >= 2.0).cloned().collect();
-        if first_gone != before {
-            let mut all = obj(&ctx["data"]["tile_gone"]);
-            all[tab.as_str()] = first_gone;
-            ab::data("tile_gone", all);
-        }
+            let removed: Vec<String> = gone_now.iter().filter(|id| now - first_gone[id.as_str()].as_f64().unwrap_or(now) >= 2.0).cloned().collect();
+            if first_gone != before {
+                let mut all = obj(&ctx["data"]["tile_gone"]);
+                all[tab.as_str()] = first_gone;
+                ab::data("tile_gone", all);
+            }
+            removed
+        };
         if removed.is_empty() {
             if tab == cur {
                 seen(&tab, &slots);
@@ -363,10 +377,9 @@ fn compact_closed() {
                 let at = slots.get(&closed).copied().unwrap_or(0);
                 let before = m.iter().filter(|(_, c)| **c < at).max_by_key(|(_, c)| **c).map(|(id, _)| id.clone());
                 let next = before.or_else(|| m.iter().min_by_key(|(_, c)| **c).map(|(id, _)| id.clone()));
-                if let Some(id) = next {
-                    set_selected(&id);
-                    focus_tile(&id);
-                }
+                let id = next.as_deref().unwrap_or("cell:0");
+                set_selected(id);
+                focus_tile(id);
             }
         }
         if tab == cur {
@@ -435,10 +448,11 @@ fn open_count() -> i64 {
 
 // state.tile_pending {label, at, count}: shown as a placeholder tile until a new tile appears (the
 // open count grows) or 60 s pass.
-fn mark_pending(label: &str) {
-    let now = ab::context()["now"].as_f64().unwrap_or(0.0);
-    ab::set("tile_pending", json!({ "label": label, "at": now, "count": open_count() }));
-    want_adopt();
+fn mark_pending(label: &str) -> Value {
+    let at = ab::context()["now"].clone();
+    ab::set("tile_pending", json!({ "label": label, "at": at, "count": open_count() }));
+    ab::set("tile_adopt", at.clone());
+    at
 }
 
 // state.tile_adopt (a time): the user just asked for a new tile. The next tile to appear on this tab
@@ -478,6 +492,7 @@ fn adopt_new(m: &mut BTreeMap<String, i64>) {
 
 fn check_pending() {
     let ctx = ab::context();
+    if ctx["data"]["agent_starts"].as_object().is_some_and(|m| !m.is_empty()) { finish_agents(&ctx); }
     let p = &ctx["state"]["tile_pending"];
     if p.is_null() {
         return;
@@ -615,9 +630,12 @@ fn grid_cols(w: f64) -> i64 {
 // How many cells the grid shows (same as its jq): the rows the tiles fill, at least a screenful, plus
 // one more row when every cell is taken.
 fn grid_cells(m: &BTreeMap<String, i64>, cols: i64, wh: f64) -> i64 {
+    covered_cells(&cover(m, cols), cols, wh)
+}
+
+fn covered_cells(cov: &BTreeMap<i64, String>, cols: i64, wh: f64) -> i64 {
     let ch = (((wh - 110.0) / 2.0).floor()).max(340.0);
     let vis = ((((wh - 58.0) - 12.0) / (ch + 10.0)).floor() as i64).max(1);
-    let cov = cover(m, cols);
     let mx = cov.keys().copied().max().unwrap_or(-1);
     let rows = ((mx + 1 + cols - 1) / cols).max(vis);
     let used = cov.len() as i64;
@@ -651,12 +669,8 @@ fn set_selected(id: &str) {
 // later (focusing straight from one text box to another left keys dead until the window was clicked).
 // chat.show runs first: a new agent tile has no message box until it has.
 fn focus_tile(id: &str) {
-    // The old responder can still be reported while focus moves through "none".
-    // Ignore only that stale sample. A real click on another tile can still take over.
-    let ctx = ab::context();
-    ab::data("tile_focus_seen", ctx["app"]["focus_tile"].clone());
-    let seq = ctx["data"]["tile_focus_transfer"]["seq"].as_u64().unwrap_or(0) + 1;
-    ab::data("tile_focus_transfer",json!({"seq":seq,"to":id,"from":ctx["app"]["focus_tile"],"until":ctx["now"].as_f64().unwrap_or(0.0)+0.35}));
+    let seq = ab::context()["data"]["tile_focus_seq"].as_u64().unwrap_or(0) + 1;
+    ab::data("tile_focus_seq", json!(seq));
     ab::run(json!({ "do": "focus", "area": "none" }));
     // An empty cell (the New tile box) has nothing to type in.
     if id.starts_with("cell:") {
@@ -665,7 +679,7 @@ fn focus_tile(id: &str) {
     let id = id.to_string();
     let tab = cur_tab();
     ab::after(150, move || {
-        if ab::context()["data"]["tile_focus_transfer"]["seq"].as_u64() != Some(seq) || cur_tab() != tab || selected().as_deref() != Some(id.as_str()) {
+        if ab::context()["data"]["tile_focus_seq"].as_u64() != Some(seq) || cur_tab() != tab || selected().as_deref() != Some(id.as_str()) {
             return;
         }
         // Tiles that aren't agent chats: the designer's message box, a Redo agent's, or the shell itself.
@@ -683,7 +697,7 @@ fn focus_tile(id: &str) {
                 "browser" => ab::run(json!({ "do": "browser.page", "what": "focus" })),
                 _ => {
                     ab::run(json!({ "do": "terminal.select", "path": tile["cwd"].as_str().unwrap_or(""), "id": t }));
-                    ab::run(json!({ "do": "focus", "area": "terminal" }));
+                    ab::run(json!({ "do": "terminal.focus", "path": tile["cwd"], "id": t }));
                 }
             }
             return;
@@ -907,6 +921,181 @@ fn request_companion(source: String) {
     launch_companion(source,dir.to_owned());
 }
 
+// Resolve the host before the folder. The worktree cache includes disconnected
+// machines, and the same project (even the same path) can exist on two hosts.
+fn agent_target(ctx: &Value, args: &Value, repo: &str) -> Result<(String, String), String> {
+    let app = &ctx["app"];
+    let local = app["local_host"].as_str().unwrap_or("mac");
+    let host = app["default_host"].as_str().unwrap_or(local);
+    if app["hosts_up"][host] != true {
+        return Err(format!("Can't start an agent on {host}. It's disconnected."));
+    }
+    let daemon = &ctx["settings"]["daemon"];
+    let projects = &daemon["local_projects"];
+    let dir = if let Some(path) = args["dir"].as_str() {
+        path.to_owned()
+    } else if host == local && projects.is_object() {
+        projects[repo]["primary"].as_str().ok_or_else(|| format!("Choose a local folder for {repo} first."))?.to_owned()
+    } else {
+        ctx["worktrees"].as_array().into_iter().flatten()
+            .find(|w| w["host"] == host && w["repo"] == repo && w["is_primary"] == true)
+            .and_then(|w| w["path"].as_str())
+            .or_else(|| daemon["hosts"][host]["repos"][repo]["primary"].as_str())
+            .or_else(|| daemon["repos"][repo]["primary"].as_str())
+            .map(str::to_owned).unwrap_or_else(|| format!("~/code/{repo}"))
+    };
+    Ok((host.to_owned(), dir))
+}
+
+// Reserve an empty cell immediately, without adding a fake chat to the saved layout.
+// Several launches may overlap. Only a matching daemon reply can claim its reservation.
+fn reserve_agent(ctx: &Value) -> String {
+    let st = &ctx["state"];
+    let tab = st["tab_cur"].as_str().unwrap_or("work");
+    let w = main_w(ctx);
+    let wh = ctx["app"]["window"]["height"].as_f64().unwrap_or(1000.);
+    let cols = grid_cols(w);
+    // A reconnect can restore a chat before the saved slots catch up. Reserve against
+    // the actual span-aware layout so we never start underneath an existing tile.
+    let layout = assignment();
+    if to_map(&st["tile_slots"]) != layout { save(&layout); }
+    let mut used = cover(&layout, cols);
+    let drawn = covered_cells(&used, cols, wh);
+    let mut starts = obj(&ctx["data"]["agent_starts"]);
+    for p in starts.as_object().unwrap().values().filter(|p| p["tab"] == tab) {
+        if let Some(i) = p["cell"].as_i64() { used.insert(i, String::new()); }
+    }
+    let total = covered_cells(&used, cols, wh);
+    let cell = st["tab_sel"][tab].as_str().and_then(empty_cell)
+        .filter(|i| (0..total).contains(i) && !used.contains_key(i))
+        .unwrap_or_else(|| (0..).find(|i| !used.contains_key(i)).unwrap());
+    let seq = ctx["data"]["tile_focus_seq"].as_u64().unwrap_or(0) + 1;
+    let key = seq.to_string();
+    starts[&key] = json!({"tab":tab,"cell":cell,"at":ctx["now"]});
+    ab::data("agent_starts", starts);
+    ab::data("tile_focus_seq", seq);
+    // The New tile menu also arms the generic next-tile handler. This launch owns its own focus.
+    ab::set("tile_adopt", Value::Null);
+    let mut sel = obj(&st["tab_sel"]);
+    sel[tab] = json!(format!("cell:{cell}"));
+    ab::set("tab_sel", sel);
+    ab::run(json!({"do":"focus","area":"none"}));
+    scroll_to(cell, w, wh);
+    if cell >= drawn {
+        // Several quick presses can add a row beyond the existing scroll bounds.
+        let tab = tab.to_owned();
+        ab::after(40, move || {
+            let ctx = ab::context();
+            if ctx["data"]["tile_focus_seq"] == seq && cur_tab() == tab && selected() == Some(format!("cell:{cell}")) {
+                scroll_to(cell, w, wh);
+            }
+        });
+    }
+    key
+}
+
+// A model can arrive before the RPC reply, or vice versa. Join them by chat ID,
+// never by open count, arrival order or the currently selected project.
+fn finish_agents(ctx: &Value) {
+    let Some(starts) = ctx["data"]["agent_starts"].as_object().filter(|m| !m.is_empty()) else { return };
+    let mut remaining = starts.clone();
+    let st = &ctx["state"];
+    let cur = st["tab_cur"].as_str().unwrap_or("work");
+    let mut homes = obj(&st["tile_tab"]);
+    let mut tabs = obj(&st["tab_slots"]);
+    let mut selections = obj(&st["tab_sel"]);
+    let mut focus = None;
+    let mut placed = false;
+    for (key, p) in starts {
+        let id = p["chat"].as_str().unwrap_or("");
+        if id.is_empty() || !ctx["chats"].as_array().into_iter().flatten().any(|c| c["id"] == id && c["open"] == true) {
+            if ctx["now"].as_f64().unwrap_or(0.) - p["at"].as_f64().unwrap_or(0.) > 60. {
+                remaining.remove(key);
+                ab::notify("Agent startup hasn't been confirmed. Check the sidebar before retrying.");
+            }
+            continue;
+        }
+        remaining.remove(key);
+        let tab = p["tab"].as_str().unwrap_or(cur);
+        if tab != cur && !st["tile_tabs"].as_array().into_iter().flatten().any(|t| t["id"] == tab) { continue; }
+        let cell = p["cell"].as_i64().unwrap_or(0);
+        homes[id] = json!(tab);
+        let mut slots = to_map(&tabs[tab]);
+        slots.remove(id);
+        // Keep any tile the user moved into this space during startup.
+        let taken = cover(&slots, grid_cols(main_w(ctx)));
+        let dest = if taken.contains_key(&cell) { (0..).find(|i| !taken.contains_key(i)).unwrap() } else { cell };
+        slots.insert(id.to_owned(), dest);
+        tabs[tab] = to_value(&slots);
+        placed = true;
+        if tab != cur && selections[tab] == format!("cell:{cell}") {
+            selections[tab] = json!(id);
+        }
+        if tab == cur && st["tab_sel"][cur] == format!("cell:{cell}")
+            && ctx["data"]["tile_focus_seq"].as_u64() == key.parse().ok()
+            && ctx["app"]["focus_tile"].is_null() && ctx["app"]["focus_area"].as_str().unwrap_or("").is_empty() {
+            focus = Some((id, dest));
+        }
+    }
+    if remaining.len() != starts.len() { ab::data("agent_starts", remaining); }
+    if !placed { return; }
+    if selections != st["tab_sel"] { ab::set("tab_sel", selections); }
+    ab::set("tile_tab", homes);
+    ab::set("tab_slots", tabs);
+    ab::run(json!("tiles.pin_all"));
+    if let Some((id, dest)) = focus {
+        // The old composer was blurred on key-down. No second blur, 150ms focus
+        // timer or 300ms delayed jump is necessary when the real composer arrives.
+        set_selected(id);
+        ab::run(json!({"do":"focus","area":"composer","chat":id}));
+        scroll_to(dest, main_w(ctx), ctx["app"]["window"]["height"].as_f64().unwrap_or(1000.));
+    }
+}
+
+fn start_agent(args: &Value, repo: &str, ctx: &Value) {
+    let (host, dir) = match agent_target(ctx, args, repo) {
+        Ok(target) => target,
+        Err(reason) => {
+            ab::set("tile_adopt", Value::Null);
+            return ab::notify(reason);
+        }
+    };
+    let key = reserve_agent(ctx);
+    let settings = &ctx["settings"];
+    let na = &settings["new_agent"];
+    // Use the same daemon request as chat.new, with an explicit host and a
+    // reply so the tile can report an error even if the status bar changes.
+    ab::daemon_on(Some(&host), "chat_new", json!({
+        "name": settings["strings"]["new_chat_name"].as_str().unwrap_or("New chat"),
+        "kind": settings["chat"]["new_kind_in_folder"].as_str().unwrap_or("primary"),
+        "auto_name": true, "dir": dir,
+        "agent": na["agent"].as_str().unwrap_or("claude"),
+        "model": na["model"].as_str().unwrap_or("claude-opus-5-5")
+    }), move |reply, error| {
+        let ctx = ab::context();
+        let mut starts = obj(&ctx["data"]["agent_starts"]);
+        if starts[&key].is_null() { return; }
+        if let Some(id) = reply["stdout"].as_str().and_then(|s| s.split_whitespace().next()).filter(|_| error.is_none()) {
+            // Set the home tab before the first open model can claim this chat elsewhere.
+            let mut homes = obj(&ctx["state"]["tile_tab"]);
+            let tab = &starts[&key]["tab"];
+            if ctx["state"]["tile_tabs"].as_array().is_some_and(|tabs| tabs.iter().any(|t| t["id"] == *tab)) {
+                homes[id] = tab.clone();
+                ab::set("tile_tab", homes);
+            }
+            starts[&key]["chat"] = json!(id);
+            ab::data("agent_starts", starts);
+            finish_agents(&ab::context());
+            return;
+        }
+        starts.as_object_mut().unwrap().remove(&key);
+        ab::data("agent_starts", starts);
+        let reason = error.unwrap_or_else(|| "No chat ID returned. Check the sidebar before retrying.".into());
+        ab::notify(format!("Couldn't start an agent in {dir}. {reason}"));
+    });
+}
+
+
 fn init() {
     ab::action("tiles.leave_companions", |args,_| {
         let Some(id) = args["chat"].as_str() else { return };
@@ -1003,20 +1192,16 @@ fn init() {
         ab::set("term_tiles", Value::Array(list));
         ab::run(json!({ "do": "terminal.new", "path": cwd.clone(), "id": id.clone(), "label": label, "cwd": cwd, "host": "mac" }));
         want_adopt();
-        ab::run(json!({ "do": "focus", "area": "terminal" }));
         ab::run(json!("tiles.pin_all"));
     });
     ab::action("tiles.close_terminal", |args, _| {
         let id = args["id"].as_str().unwrap_or("").to_string();
-        let list: Vec<Value> = term_tiles().into_iter().filter(|t| t["id"].as_str() != Some(id.as_str())).collect();
-        if let Some(t) = term_tiles().iter().find(|t| t["id"].as_str() == Some(id.as_str())) {
-            let cwd = t["cwd"].as_str().unwrap_or("").to_string();
-            ab::run(json!({ "do": "terminal.close", "path": cwd, "id": id.clone() }));
-        }
+        let mut list = term_tiles();
+        let Some(at) = list.iter().position(|t| t["id"] == id && t["kind"].as_str().unwrap_or("").is_empty()) else { return };
+        let tile = list.remove(at);
+        ab::run(json!({ "do": "terminal.close", "path": tile["cwd"], "id": id }));
         ab::set("term_tiles", Value::Array(list));
-        let mut m = assignment();
-        m.remove(&format!("term:{id}"));
-        save(&m);
+        compact_closed(Some(&format!("term:{id}")));
     });
     // Lock in today's positions so tiles don't reshuffle as chats open and close.
     // The New tile list runs this first: the tile it opens is selected and takes typing (adopt_new).
@@ -1042,27 +1227,11 @@ fn init() {
     });
     // A new agent (settings new_agent: GPT-6.3 Astra) in the repo picked in the New tile list, with a "Starting agent…" placeholder tile until it lands.
     // {repo?, dir?}: another repo's primary checkout instead (dir: where it is when no chat has run there yet).
-    ab::action("tiles.new_agent", |args, _| {
-        let ctx = ab::context();
+    ab::action("tiles.new_agent", |args, ctx| {
         // No repo given: the one picked in the New tile list (state.agent_repo; turtwig unless changed).
         let picked = ctx["state"]["agent_repo"].as_str().unwrap_or("turtwig").to_string();
         let repo = args["repo"].as_str().unwrap_or(&picked);
-        let fallback = args["dir"].as_str().map(|d| d.to_string()).unwrap_or_else(|| project_folder(&repo));
-        // A local folder choice is authoritative even if an earlier checkout
-        // with the same name is still in the worktree cache.
-        let dir = if ctx["settings"]["daemon"]["local_projects"].is_object() {
-            fallback
-        } else {
-            ctx["worktrees"].as_array().into_iter().flatten()
-                .find(|w| w["repo"].as_str() == Some(repo) && w["is_primary"].as_bool() == Some(true))
-                .and_then(|w| w["path"].as_str().map(str::to_owned))
-                .unwrap_or(fallback)
-        };
-        mark_pending("Starting agent…");
-        // settings new_agent {agent, model}: GPT-6.3 Astra unless changed there.
-        let na = &ctx["settings"]["new_agent"];
-        let (agent, model) = (na["agent"].as_str().unwrap_or("claude"), na["model"].as_str().unwrap_or("claude-opus-5-5"));
-        ab::run(json!({ "do": "chat.new", "dir": dir, "agent": agent, "model": model }));
+        start_agent(&args, repo, &ctx);
     });
     // Other scripts (the orchestrator) show the same placeholder.
     ab::action("tiles.pending", |args, _| {
@@ -1239,6 +1408,36 @@ fn init() {
         sel[tab.as_str()] = json!(tile);
         ab::set("tab_sel", sel);
     });
+    // A standalone folder can have a selected tile without a matching worktree.
+    // Never fall through to another worktree's chat when closing from the grid.
+    ab::action("tiles.close_selected", |_, ctx| {
+        let st = &ctx["state"];
+        let tab = st["tab_cur"].as_str().unwrap_or("work");
+        let Some(id) = st["tab_sel"][tab].as_str() else { return };
+        // Close only the outlined tile. If focus just moved, let the ring catch
+        // up first. Never close the workspace's previous chat as a fallback.
+        if !st["tile_slots"][id].is_number() || st["tile_tab"][id].as_str().is_some_and(|owner| owner != tab)
+            || ctx["app"]["focus_tile"].as_str().is_some_and(|focused| focused != id) {
+            return;
+        }
+        if let Some(term) = id.strip_prefix("term:") {
+            if st["term_tiles"].as_array().into_iter().flatten().any(|t| t["id"] == term && t["kind"].as_str().unwrap_or("").is_empty()) {
+                ab::run(json!({"do":"tiles.close_terminal", "id":term}));
+            }
+            return;
+        }
+        let Some(chat) = ctx["chats"].as_array().into_iter().flatten().find(|c| c["id"] == id && c["open"] == true) else { return };
+        let close = json!({"do":"chat.close", "chat":id});
+        if matches!(chat["state"].as_str(), Some("working" | "waiting")) {
+            ab::run(json!({
+                "do":"confirm", "title":format!("Stop “{}”?", chat["name"].as_str().unwrap_or("this agent")),
+                "text":"Closing this tile stops the agent. You can reopen the chat from History.",
+                "confirm":"Stop and close", "cancel":"Keep it running", "then":close
+            }));
+        } else {
+            ab::run(close);
+        }
+    });
     // Select a tile in the current tab (the accent ring); focus: also put typing in its box.
     ab::action("tiles.select", |args, _| {
         let id = args["id"].as_str().unwrap_or("").to_string();
@@ -1248,6 +1447,8 @@ fn init() {
         set_selected(&id);
         if args["focus"].as_bool() == Some(true) {
             focus_tile(&id);
+        } else {
+            ab::run(json!({"do":"focus", "area":"none", "unless_tile":id}));
         }
     });
     // Show a tile from anywhere (the sidebar, a flag): switch to its tab, select it, put typing in its box
@@ -1400,12 +1601,14 @@ fn init() {
     ab::on("start", |_, _| {
         ensure_tabs();
         preserve_transient_chats();
-        // The selection ring follows the keyboard: Tab (or anything else but a click) can carry typing from
-        // one tile's message box or terminal to another's, and the ring goes with it.
         ab::every(150, || {
-            let ctx = ab::context();
-            // This timer already watches focus. Only recompute on a change of grid,
-            // never for every pixel of a live resize or in the middle of a drag.
+            // Probe just the grid and toolbar. Older hosts still support full snapshots.
+            let ctx = ab::call_sync("context.fields", json!([
+                "app.window.width", "app.connected", "app.drag.kind", "app.ctrl_shift_held",
+                "state.tab_cur", "state.tab_sel", "state.tile_layouts", "state.tile_tab",
+                "browser.detached", "data.tile_tool"
+            ])).unwrap_or_else(|_| ab::context());
+            // Recompute only when the grid changes, never mid-drag.
             let tab = ctx["state"]["tab_cur"].as_str().unwrap_or("work");
             let width = ctx["app"]["layout"]["main-area"]["w"].as_f64()
                 .or_else(||ctx["app"]["window"]["width"].as_f64()).unwrap_or(0.);
@@ -1415,30 +1618,15 @@ fn init() {
             }
             let cursor = &ctx["data"]["tile_tool"];
             if cursor.is_object() && (ctx["app"]["ctrl_shift_held"] != true
-                || cursor["id"].as_str() != selected().as_deref()) {
+                || cursor["id"].as_str() != ctx["state"]["tab_sel"][tab].as_str()) {
                 ab::data("tile_tool", Value::Null);
-            }
-            let now = ctx["app"]["focus_tile"].as_str().map(str::to_string);
-            let last = ctx["data"]["tile_focus_seen"].as_str().map(str::to_string);
-            let transfer = &ctx["data"]["tile_focus_transfer"];
-            if transfer["until"].as_f64().unwrap_or(0.0) > ctx["now"].as_f64().unwrap_or(0.0)
-                && transfer["to"].as_str() == selected().as_deref() && transfer["from"].as_str() == now.as_deref() { return; }
-            if now == last {
-                return;
-            }
-            ab::data("tile_focus_seen", now.clone().map(Value::String).unwrap_or(Value::Null));
-            let Some(id) = now else { return };
-            // Only a tile on this tab, and not while a selection change of our own is settling.
-            let on_tab = ctx["state"]["tile_slots"][id.as_str()].is_number();
-            if on_tab && selected().as_deref() != Some(id.as_str()) {
-                set_selected(&id);
             }
         });
         ab::run(json!("tiles.pin_all"));
         // Pin the designer's cell whenever it opens (⌘⇧D, the palette button or the New tile menu).
         ab::every(700, || {
             check_pending();
-            compact_closed();
+            compact_closed(None);
             preserve_transient_chats();
             let ctx = ab::context();
             let open = ctx["state"]["designer_open"].as_bool() == Some(true);
@@ -1458,7 +1646,26 @@ fn init() {
             }
         });
     });
-    ab::on("model", |_, _| preserve_transient_chats());
+    // Follow actual keyboard changes before the grid is painted, including Tab
+    // and direct terminal clicks. Drop stale events after tab or focus changes.
+    ab::on("tile.focused", |ev, ctx| {
+        let Some(id) = ev["id"].as_str() else { return };
+        let st = &ctx["state"];
+        let tab = st["tab_cur"].as_str().unwrap_or("work");
+        if ctx["app"]["focus_tile"] == id && st["tile_slots"][id].is_number()
+            && st["tab_sel"][tab] != id && st["tile_tab"][id].as_str().unwrap_or(tab) == tab {
+            set_selected(id);
+        }
+    });
+    ab::on("chat.closed", |ev, _| {
+        if let Some(id) = ev["id"].as_str() {
+            compact_closed(Some(id));
+        }
+    });
+    ab::on("model", |_, ctx| {
+        finish_agents(&ctx);
+        preserve_transient_chats();
+    });
     ab::on("chat.added", |_, _| {
         take_over_replaced();
         ab::run(json!("tiles.pin_all"));

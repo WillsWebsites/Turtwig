@@ -103,7 +103,7 @@ AGENTS = {
     "codex": {
         "transport": "sdk",
         "bin": "codex", "session": "discovered", "sessions_dir": "~/.codex/sessions",
-        "transcripts_root": "~/.codex/sessions", "backup_dir": "codex-sessions",
+        "transcripts": "codex", "transcripts_root": "~/.codex/sessions", "backup_dir": "codex-sessions",
         "hooks_file": "~/.codex/hooks.json", "hooks_home_env": "CODEX_HOME", "provider": "openai",
         "hook_events": ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop",
                         "SessionEnd"],
@@ -906,6 +906,10 @@ def after_launch(chat):
     agent = agent_def(chat)
     if agent.get("remote_control"):
         background("_rc", chat["id"])
+    # codex-sdk records the exact thread and transcript before acknowledging initialize.
+    # Polling by checkout and timestamp can race another new chat in the same folder.
+    if chat.get("transport") == "sdk" and agent.get("transcripts") == "codex":
+        return
     if agent.get("session") == "discovered" and not chat.get("session_id"):
         background("_session", chat["id"])
 

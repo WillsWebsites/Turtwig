@@ -1,0 +1,11 @@
+#!/bin/bash
+# Only in a Turtwig SDK environment. Remove this directory before delegating.
+here=${0%/*}
+path=":$PATH:"
+while [[ $path == *":$here:"* ]]; do path=${path/":$here:"/:}; done
+path=${path#:}
+export PATH=${path%:}
+if [[ -x "$TURTWIG_STACK_GUARD" && $1 == --connection && $2 == podman-machine-default-root && ( $3 == run || $3 == unpause ) ]]; then
+  exec "$TURTWIG_STACK_GUARD" guard-podman "$@"
+fi
+exec podman "$@"

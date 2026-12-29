@@ -539,6 +539,16 @@ fn combine(turn: Option<String>, hook: Option<(String, Option<Value>)>) -> Optio
     }
 }
 
+fn chat_capabilities(agent: &str, is_sdk: bool, selection: &Value) -> Value {
+    let mut caps = crate::agents::capabilities(agent, if is_sdk { "sdk" } else { "tui" });
+    // A pending model or effort change applies on the next turn. Steering
+    // would address the old run and selection::apply refuses it.
+    if selection.is_object() {
+        caps["steering"] = Value::Bool(false);
+    }
+    caps
+}
+
 fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Vec<Chat> {
     let dir = util::agent_home().join("state").join("registry").join("chats");
     let here = hosts::here();
@@ -637,7 +647,7 @@ fn chats(states: &ChatStates, sdk: &HashMap<String, crate::sdk::Snapshot>) -> Ve
             status_line: activity,
             screen,
             transport: if is_sdk { "sdk".into() } else { "tui".into() },
-            capabilities: crate::agents::capabilities(&agent, if is_sdk { "sdk" } else { "tui" }),
+            capabilities: chat_capabilities(&agent, is_sdk, &v["selection"]),
             mode: snap.filter(|_| is_sdk).and_then(|x| x.mode.clone()).or_else(|| s("mode")),
             effort_levels: crate::agents::effort_levels(
                 v.pointer("/selection/agent").and_then(Value::as_str).unwrap_or(&agent),
@@ -774,6 +784,16 @@ pub fn build(caches: &Arc<Caches>, states: &ChatStates, last_seq: i64, sdk: &Has
 mod tests {
     use super::{combine, own_screen, pane_activity, parse_head, parse_remote, suggestion, track_activity, typed_input, GitInfo};
     use serde_json::json;
+
+    #[test]
+    fn steering_waits_for_the_pending_selection() {
+        let caps = |pick| super::chat_capabilities("codex", true, &pick);
+        assert_eq!(caps(json!(null))["steering"], true);
+        for pick in [json!({"model":"other"}), json!({"effort":"high"}), json!({"agent":"claude"})] {
+            assert_eq!(caps(pick)["steering"], false);
+        }
+        assert_eq!(caps(json!(null))["steering"], true);
+    }
 
     #[test]
     fn remotes_name_their_host_and_project() {

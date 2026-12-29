@@ -8,4 +8,8 @@ if setup=$(python3 "$(dirname "$0")/abxcfg.py" agent-env 2> /dev/null); then
 else
   echo "agent-env: couldn't read the agent-box settings; running without them" >&2
 fi
+# Limit only Labs sandbox launches from SDK sessions with a matching native guard.
+if [[ "$OSTYPE" == darwin* && -x "$TURTWIG_STACK_GUARD" ]] && command -v podman >/dev/null; then
+  export PATH="$(dirname "$0")/stack-tools:$PATH"
+fi
 exec "$@"

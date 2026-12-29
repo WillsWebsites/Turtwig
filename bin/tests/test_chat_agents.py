@@ -42,6 +42,29 @@ def register(entry):
 
 
 class Templates(unittest.TestCase):
+    def test_only_terminal_codex_needs_session_discovery(self):
+        from unittest.mock import patch
+        with patch.object(chat, "background") as background:
+            chat.after_launch({"agent": "codex", "transport": "sdk", "id": "sdk-chat"})
+            background.assert_not_called()
+            chat.after_launch({"agent": "codex", "transport": "tui", "id": "terminal-chat"})
+            background.assert_called_once_with("_session", "terminal-chat")
+
+    def test_codex_sdk_launch_with_partial_config(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        entry = {"id": "new-chat", "name": "New chat", "agent": "codex", "dir": HOME}
+        with patch.object(chat, "find", return_value=entry), patch.object(chat, "save"), \
+                patch.object(chat, "ensure_worktree", return_value=Path(HOME)), \
+                patch.object(chat, "option", side_effect=lambda key, default=None: {"claude": {}} if key == "agents" else default), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            chat.cmd__sdk_launch(SimpleNamespace(chat=entry["id"]))
+        argv = json.loads(output.getvalue())["argv"]
+        self.assertIn("codex-sdk", [Path(a).name for a in argv])
+        self.assertIn("--chat", argv)
+
     def test_optional_groups_drop_when_empty(self):
         t = ["{bin}", "--session-id", "{id}", ["--model", "{model}"], ["{prompt}"]]
         self.assertEqual(chat.fill(t, {"bin": "claude", "id": "x", "model": None, "prompt": "hi"}),

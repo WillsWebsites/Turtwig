@@ -217,7 +217,7 @@ pub(super) fn apply(shared: &Arc<Shared>, id: &str) -> Result<(), String> {
     let Some(pick) = chat.get("selection").filter(|v| v.is_object()) else { return Ok(()) };
     let busy = shared.sdk.running(id).is_some_and(|c| matches!(c.snapshot().state.as_str(), "working" | "waiting"))
         || shared.model.lock().unwrap().as_ref().is_some_and(|m| m.chats.iter().any(|c| c.id == id && matches!(c.state.as_str(), "working" | "waiting")));
-    if busy { return Err("The model change is saved. Wait for this turn to finish before sending the next message.".into()); }
+    if busy { return Err(agent_box_protocol::MODEL_CHANGE_BUSY.into()); }
     let agent = pick["agent"].as_str().ok_or("Missing target agent")?;
     let cross_provider = agent != agents::of(&chat);
     let (mut entries, native_total) = read_chat(&chat)?;

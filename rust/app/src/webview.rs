@@ -1,8 +1,8 @@
 /*! Web pages inside the window: each browser tab is a native view laid over the spot its `webview` node
 is drawn at. The engine is Chromium when the app bundle carries it (`chromium`), else the system's WebKit.
 Tabs live until `browser.close`, so one that isn't drawn (another tab is showing, its tile is on another
-Turtwig tab) keeps its page, scroll position and session. A Chromium tab that isn't drawn is parked (out
-of sight, still rendering and running at full speed, so an agent can drive it); a WebKit one is hidden.
+Turtwig tab) keeps its page, scroll position and session. Chromium tabs stay warm briefly after use,
+then hide until selected or driven. WebKit tabs hide immediately.
 
 The view is a child of the window's own view, above everything the app draws: a `webview` node should
 not be drawn while a menu or dialog has to appear over it.
@@ -40,6 +40,8 @@ struct Tab {
     radius: f64,
     bottom_corners: bool,
     shown: bool,
+    parked_at: Option<std::time::Instant>,
+    hidden: bool,
     /** The page's size when last drawn: a parked page keeps it. */
     size: CGSize,
     /** Where the page was last drawn, in window points from the top left: the part showing, and the whole page. */
@@ -55,8 +57,8 @@ impl Tab {
         }
     }
 
-    /** Out of sight. WebKit: hidden. Chromium: parked in a corner, invisible but still drawing, so the page
-    keeps running at full speed and can be driven and pictured while another tab shows. */
+    // Keep the last viewport while a sequence of background browser actions runs.
+    // A grace period also avoids hiding/showing the native view on quick switches.
     fn put_away(&mut self) {
         if !self.shown {
             return;
@@ -68,6 +70,7 @@ impl Tab {
                     let _: () = msg_send![&*self.clip, setHidden: true];
                 }
                 Engine::Chromium(_) => {
+                    self.parked_at = Some(std::time::Instant::now());
                     let _: () = msg_send![&*self.clip, setAlphaValue: 0.0f64];
                     let _: () = msg_send![&*self.clip, setFrame: CGRect::new(CGPoint::new(0., 0.), CGSize::new(1., 1.))];
                     let view = self.view();
@@ -85,6 +88,8 @@ impl Tab {
             return;
         }
         self.shown = true;
+        self.hidden = false;
+        self.parked_at = None;
         unsafe {
             let _: () = msg_send![&*self.clip, setHidden: false];
             let _: () = msg_send![&*self.clip, setAlphaValue: 1.0f64];
@@ -131,6 +136,10 @@ pub fn take_events() -> Vec<(String, Value)> {
 
 pub fn any() -> bool {
     detached::active() || TABS.with(|t| !t.borrow().is_empty()) || PENDING.with(|p| !p.borrow().is_empty()) || CLOSING.with(|c| !c.borrow().is_empty()) || TOASTS.with(|t| !t.borrow().is_empty())
+}
+
+pub(crate) fn tab_shown(id: &str) -> bool {
+    TABS.with(|t| t.try_borrow().is_ok_and(|tabs| tabs.get(id).is_some_and(|tab| tab.shown)))
 }
 
 /** A page is on screen now. */
@@ -242,7 +251,7 @@ fn delegate() -> Option<Retained<Delegate>> {
 }
 
 /** The window's own view (GPUI draws into it); pages are added to it. */
-fn host_view(window: &Window) -> Option<*mut AnyObject> {
+pub(crate) fn host_view(window: &Window) -> Option<*mut AnyObject> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as *mut AnyObject),
@@ -371,10 +380,24 @@ fn ensure(id: &str, url: &str, host: *mut AnyObject) -> bool {
         (clip, Engine::WebKit(web))
     };
     PENDING.with(|p| p.borrow_mut().retain(|(i, _)| i != id));
-    let mut tab = Tab { clip, engine, frames: None, radius: -1., bottom_corners: false, shown: true, size, placed: None };
+    let mut tab = Tab { clip, engine, frames: None, radius: -1., bottom_corners: false, shown: true, parked_at: None, hidden: false, size, placed: None };
     tab.put_away();
     TABS.with(|t| t.borrow_mut().insert(id.to_string(), tab));
     true
+}
+
+// Renew only the tab used by this command. Never reveal it or transfer keyboard focus.
+pub fn wake(id: &str) {
+    TABS.with(|tabs| {
+        let mut tabs = tabs.borrow_mut();
+        let Some(tab) = tabs.get_mut(id) else { return };
+        if tab.shown || !matches!(tab.engine, Engine::Chromium(_)) { return; }
+        tab.parked_at = Some(std::time::Instant::now());
+        if tab.hidden {
+            tab.hidden = false;
+            unsafe { let _: () = msg_send![&*tab.clip, setHidden: false]; }
+        }
+    });
 }
 
 /** A few times a second: makes the tabs that waited for Chromium to start, and lets go of closed ones. */
@@ -386,6 +409,14 @@ pub fn tick() {
         }
     }
     let now = std::time::Instant::now();
+    TABS.with(|tabs| {
+        for tab in tabs.borrow_mut().values_mut() {
+            if !tab.shown && !tab.hidden && tab.parked_at.is_some_and(|at| now.duration_since(at).as_secs() >= 30) {
+                tab.hidden = true;
+                unsafe { let _: () = msg_send![&*tab.clip, setHidden: true]; }
+            }
+        }
+    });
     TOASTS.with(|t| {
         t.borrow_mut().retain(|(card, until)| {
             if now < *until {
@@ -699,6 +730,9 @@ pub fn state() -> Value {
                     },
                 };
                 v["shown"] = json!(tab.shown);
+                if matches!(tab.engine, Engine::Chromium(_)) {
+                    v["idle_hidden"] = json!(tab.hidden);
+                }
                 (id.clone(), v)
             })
             .collect()
@@ -1049,7 +1083,7 @@ pub(crate) fn check_focus_handoff() -> Result<(), String> {
         let id = "focus-regression".to_string();
         TABS.with(|tabs| tabs.borrow_mut().insert(id.clone(), Tab {
             clip, engine: Engine::WebKit(page.clone()), frames: None, radius: 0., bottom_corners: false,
-            shown: true, size: frame.size, placed: None,
+            shown: true, hidden: false, parked_at: None, size: frame.size, placed: None,
         }));
         for tracked in [Some(id.clone()), None] {
             let accepted: bool = msg_send![&*window, makeFirstResponder: &*page];

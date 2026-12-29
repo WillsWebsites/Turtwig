@@ -5,6 +5,8 @@ mod agents;
 mod codex;
 mod config;
 mod db;
+#[cfg(target_os = "macos")]
+mod dev_guard;
 mod diff;
 mod elsewhere;
 mod hosts;
@@ -19,6 +21,10 @@ mod web;
 
 fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
+        #[cfg(target_os = "macos")]
+        Some("guard-dev") => { dev_guard::guard(); Ok(()) }
+        #[cfg(target_os = "macos")]
+        Some("guard-podman") => dev_guard::containers::launch(),
         Some("run") => server::run(),
         Some("connect") => server::connect(std::env::args().any(|a| a == "--zlib")),
         Some("hook") => {
