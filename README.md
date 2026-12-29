@@ -31,11 +31,12 @@ always-on Coder workspace (the box), plus the tooling both machines share.
 
 Install Xcode Command Line Tools and Rust via rustup. With Homebrew, run
 `brew install cmake jq flock tmux gh` for the build, setup hooks, terminal
-tiles and GitHub CLI. Use the WillsWebsites account with GitHub SSH access
-to this private repository for the clone below.
+tiles and GitHub CLI. This repository is public, so the clone below needs no
+account or access. It is a read-only copy for anyone but its owner: keep your
+own changes in your own fork.
 
 ```bash
-git clone git@github.com:WillsWebsites/Turtwig.git ~/dev/turtwig
+git clone https://github.com/WillsWebsites/Turtwig.git ~/dev/turtwig
 cd ~/dev/turtwig
 bin/install
 ```
